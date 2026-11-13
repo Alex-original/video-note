@@ -250,12 +250,12 @@ def verify_callback_signature(provider, request_data):
 
 
 def qr_to_data_url(text):
-    """把二维码字符串（当面付 qr_code）转成可直接 <img> 展示的 SVG data URL。"""
+    """把二维码字符串（当面付 qr_code / B站扫码登录 url）转成可直接 <img> 展示的 PNG data URL。"""
     if not text:
         return ""
     try:
         import segno
-        svg = segno.make(text, error="M").svg_inline(scale=6, border=2)
-        return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()
+        # svg_inline 缺少 xmlns 命名空间，作为 <img> 的 data URL 无法渲染，改用 PNG
+        return segno.make(text, error="M").png_data_uri(scale=8, border=2)
     except Exception:
         return ""

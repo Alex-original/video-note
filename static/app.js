@@ -20,6 +20,11 @@ let pollTimer = null;
 let lastTasks = [];            // 最近一次任务列表
 let confirmingTaskId = null;   // 当前待确认的付费视频任务
 let expandedPreview = {};      // taskId -> 预览内容
+let biliQrTimer = null;        // B站扫码轮询定时器
+let biliQrKey = '';            // 当前二维码 key
+let biliQrUrl = '';            // 二维码内容 URL（用于移动端调起 App）
+let biliContinuePending = false; // 从转换检测进入登录弹窗时的"继续转换"标记
+let biliStatus = null;         // 缓存的 B站 登录态 {logged_in, uname, source}
 
 const STATUS = {
   running: { label: '转换中', color: '#D97706', bg: '#FEF3C7' },
@@ -75,11 +80,26 @@ function calcAmount(durationSeconds) {
 }
 
 /* ---------- API 封装 ---------- */
+const GUEST_KEY = 'vn_guest_key';
+function getGuestKey() {
+  let k = localStorage.getItem(GUEST_KEY);
+  if (!k) {
+    k = (crypto.randomUUID ? crypto.randomUUID()
+       : 'g-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+    localStorage.setItem(GUEST_KEY, k);
+  }
+  return k;
+}
+
 async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
   if (token) headers['Authorization'] = 'Bearer ' + token;
+  else headers['X-Guest-Key'] = getGuestKey();   // 未登录：按体验账户走
   const resp = await fetch(API + path, { ...opts, headers });
-  if (resp.status === 401) { doLogout(false); throw new Error('登录已过期，请重新登录'); }
+  if (resp.status === 401) {
+    if (token) { doLogout(false); throw new Error('登录已过期，请重新登录'); }
+    throw new Error('请求失败，请稍后重试');
+  }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(data.detail || '请求失败');
   return data;
@@ -92,13 +112,18 @@ async function login() {
   if (!/^1\d{10}$/.test(ph)) { setLoginMsg('请输入正确的手机号'); return; }
   if (!/^\d{6}$/.test(code)) { setLoginMsg('请输入 6 位验证码'); return; }
   try {
-    const r = await api('/auth/login', { method: 'POST', body: JSON.stringify({ phone: ph, code }) });
+    const r = await api('/auth/login', {
+      method: 'POST',
+      // 带上游客标识：后端会把体验期间转的笔记合并到这个账号
+      body: JSON.stringify({ phone: ph, code, guest_key: getGuestKey() }),
+    });
     token = r.token;
     phone = r.phone;
     canRecharge = !!r.can_recharge;
     localStorage.setItem(TOKEN_KEY, token);
     localStorage.setItem(PHONE_KEY, phone);
     localStorage.setItem(CAN_RECHARGE_KEY, canRecharge ? '1' : '0');
+    closeModal('login-view');
     enterMain();
   } catch (e) {
     setLoginMsg(e.message);
@@ -135,21 +160,46 @@ async function doLogout(callApi = true) {
   localStorage.removeItem(PHONE_KEY);
   localStorage.removeItem(CAN_RECHARGE_KEY);
   stopPolling();
-  $('login-view').classList.remove('hidden');
-  $('main-view').classList.add('hidden');
+  // 退出后回到体验账户态（不再跳整页登录）
+  enterMain();
 }
 
 function setLoginMsg(m) { $('login-msg').textContent = m; }
 
 /* ---------- 进入主界面 ---------- */
 function enterMain() {
-  $('login-view').classList.add('hidden');
+  closeModal('login-view');   // 登录弹窗（体验账户模式下不再是整页）
   $('main-view').classList.remove('hidden');
-  $('avatar').textContent = phone.slice(-2);
-  $('topbar-phone').textContent = phone.slice(0, 3) + '****' + phone.slice(-4);
+  const loggedIn = !!token;
+  if (loggedIn) {
+    $('avatar').textContent = phone.slice(-2);
+    $('topbar-phone').textContent = phone.slice(0, 3) + '****' + phone.slice(-4);
+  } else {
+    // 体验账户态：头像位置直接变成登录入口
+    $('avatar').textContent = '登录';
+    $('topbar-phone').textContent = '体验账户';
+  }
+  // 未登录时「退出」「充值」没有意义，隐藏掉
+  $('logout-btn').classList.toggle('hidden', !loggedIn);
+  $('recharge-btn').classList.toggle('hidden', !loggedIn);
+  loadBiliStatus();
   loadPresets().then(() => refreshTasks());
   startPolling();
   resumePendingOrder();
+  refreshQuota();
+}
+
+/* 顶部显示剩余次数 / 余额 */
+async function refreshQuota() {
+  try {
+    const q = await api('/me');
+    if (!q) return;
+    if (q.is_guest) {
+      $('topbar-phone').textContent = `体验账户 · 剩 ${q.remaining}/${q.total} 次`;
+    } else if ((q.free_quota || 0) > 0) {
+      $('topbar-phone').textContent = `${phone.slice(0, 3)}****${phone.slice(-4)} · 免费 ${q.free_quota} 次`;
+    }
+  } catch (e) { /* 静默 */ }
 }
 
 /* ---------- 标签（pills + 管理）---------- */
@@ -173,7 +223,27 @@ function renderPresetSelector() {
   container.querySelectorAll('.tag-pill').forEach(el => el.addEventListener('click', () => {
     currentPreset = el.dataset.name;
     renderPresetSelector();
+    updateEstimate();  // 换标签会改变是否命中缓存，费用提示要跟着变
   }));
+}
+
+/* 预览当前选中标签最终输出的格式样例（固定示例要点 + 该标签提示词，按提示词缓存） */
+async function previewPreset(refresh) {
+  const body = $('preview-body');
+  $('preview-title').textContent = currentPreset;
+  body.innerHTML = `<div class="preview-loading">正在生成样例…${refresh ? '' : '（首次约 10 秒，之后有缓存）'}</div>`;
+  openModal('preset-preview-modal');
+  const btn = $('preview-preset-btn');
+  btn.disabled = true;
+  try {
+    const url = '/presets/preview?name=' + encodeURIComponent(currentPreset) + (refresh ? '&refresh=1' : '');
+    const r = await api(url);
+    body.innerHTML = await renderNoteHtml(r.markdown || '');
+  } catch (e) {
+    body.innerHTML = `<div class="preview-error">${escapeHtml(e.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function openTagsModal() {
@@ -191,11 +261,13 @@ function renderTagManager() {
         <span class="name">${escapeHtml(p.name)}</span>
         ${i === 0 ? '<span class="def-badge">默认</span>' : ''}
         <span class="spacer"></span>
+        ${p.can_restore ? `<button class="restore-btn" data-restore="${i}">恢复默认</button>` : ''}
         <button class="icon-btn" data-del="${i}" title="删除">🗑</button>
       </div>
       <textarea class="input" rows="3" data-prompt="${i}">${escapeHtml(p.prompt)}</textarea>
     </div>`).join('');
   list.querySelectorAll('[data-del]').forEach(btn => btn.addEventListener('click', () => deletePreset(Number(btn.dataset.del))));
+  list.querySelectorAll('[data-restore]').forEach(btn => btn.addEventListener('click', () => restorePreset(Number(btn.dataset.restore))));
   list.querySelectorAll('[data-prompt]').forEach(ta => ta.addEventListener('change', () => savePreset(Number(ta.dataset.prompt), ta.value)));
 }
 
@@ -219,6 +291,19 @@ async function createNewTag() {
     $('new-tag-form').classList.add('hidden');
     renderTagManager();
     renderPresetSelector();
+  } catch (e) { alert(e.message); }
+}
+
+/* 把标签内容恢复成内置默认版（改乱了、或内置版更新过之后用）。标签名和位置不变。 */
+async function restorePreset(idx) {
+  const p = presets[idx];
+  if (!p) return;
+  if (!confirm(`把「${p.name}」的内容恢复成内置默认版？\n当前提示词会被覆盖，恢复后不好撤销。`)) return;
+  try {
+    presets = await api('/presets/restore', { method: 'POST', body: JSON.stringify({ name: p.name }) });
+    renderTagManager();
+    renderPresetSelector();
+    updateEstimate();
   } catch (e) { alert(e.message); }
 }
 
@@ -251,6 +336,17 @@ async function startConvert() {
 
 function renderEpList() {
   const list = $('ep-list');
+  // 抖音是单条视频，没有分P可选：隐掉分P列表，换成一行作者/时长
+  const isDouyin = parsedVideo.platform === 'douyin';
+  $('ep-sec-head').classList.toggle('hidden', isDouyin);
+  list.classList.toggle('hidden', isDouyin);
+  $('single-video-info').classList.toggle('hidden', !isDouyin);
+  if (isDouyin) {
+    const p = parsedVideo.pages[0] || {};
+    const dur = p.duration || 0;
+    $('single-video-info').textContent =
+      `${parsedVideo.owner || '抖音'} · 时长 ${Math.floor(dur / 60)}:${String(dur % 60).padStart(2, '0')}`;
+  }
   list.innerHTML = parsedVideo.pages.map(p => `
     <div class="ep-item ${selectedPages.has(p.page) ? 'checked' : ''}" data-page="${p.page}">
       <span class="num">P${p.page}</span>
@@ -266,21 +362,62 @@ function renderEpList() {
 }
 
 function updateEstimate() {
+  if (!parsedVideo) return;
   const sel = parsedVideo.pages.filter(p => selectedPages.has(p.page));
   const dur = sel.reduce((s, p) => s + p.duration, 0);
-  const amount = calcAmount(dur);
+  const key = [...selectedPages].sort((a, b) => a - b).join(',');
+  const hist = parsedVideo.history || [];
+  // 缓存键是 (分P, 标签) 两个维度。同分P + 同标签才复用不扣费；
+  // 同分P 换个标签就是重新生成一份新笔记，费用照收。
+  const samePages = hist.filter(h => h.page_key === key);
+  const hit = samePages.some(h => h.preset === currentPreset);
+  const otherPresets = [...new Set(samePages.map(h => h.preset).filter(n => n && n !== currentPreset))];
+  const amount = hit ? 0 : calcAmount(dur);
+
   $('selected-count').textContent = `已选 ${sel.length} / ${parsedVideo.pages.length}`;
   $('est-balance').textContent = fmtMoney(balance);
-  $('est-amount').textContent = '−' + fmtMoney(amount);
+  $('est-amount').textContent = (hit ? '' : '−') + fmtMoney(amount);
   $('est-after').textContent = fmtMoney(balance - amount);
+
+  const otherPages = hist.some(h => h.page_key && h.page_key !== key &&
+    h.page_key.split(',').some(p => selectedPages.has(Number(p))));
+  const el = $('reuse-hint');
+  if (hit) {
+    el.className = 'warn reuse-ok';
+    el.textContent = `这个分P已经用「${currentPreset}」转过，直接复用已有笔记，本次不再扣费。`;
+  } else if (otherPresets.length) {
+    el.className = 'warn reuse-warn';
+    el.textContent = `该分P已经用「${otherPresets.join('」「')}」转过。换个标签＝重新生成一份新笔记，` +
+      `不是复用，本次要按 ¥${amount.toFixed(2)} 重新计费。`;
+  } else if (otherPages) {
+    el.className = 'warn reuse-warn';
+    el.textContent = `这个视频的部分分P已经转过，但本次选的分P组合是新的，会重新计费 ¥${amount.toFixed(2)}。`;
+  } else {
+    el.className = 'warn hidden';
+    el.textContent = '';
+  }
 }
 
 async function confirmConvert() {
   if (!parsedVideo || selectedPages.size === 0) { alert('请至少选择一个分P'); return; }
+  // B站 才检查 B站 cookie（明确失效才提示登录，超时/检查失败不拦截）。
+  // 抖音的凭证是另一套，不该被 B站 cookie 失效挡住。
+  if (parsedVideo.platform !== 'douyin') {
+    const st = await loadBiliStatus();
+    if (st && st.state === 'invalid') {
+      openBiliLogin(true);
+      return;
+    }
+  }
+  doStartConvert();
+}
+
+async function doStartConvert() {
   try {
     const r = await api('/convert/start', {
       method: 'POST',
-      body: JSON.stringify({ url: parsedVideo.bvid, pages: [...selectedPages], preset: currentPreset }),
+      body: JSON.stringify({ url: parsedVideo.video_id || parsedVideo.bvid,
+                             pages: [...selectedPages], preset: currentPreset }),
     });
     closeModal('confirm-modal');
     parsedVideo = null;
@@ -288,7 +425,14 @@ async function confirmConvert() {
       alert('已复用之前的笔记，不重复扣费');
     }
     refreshTasks();
+    refreshQuota();
   } catch (e) {
+    // 体验次数用完 / 超时长：直接引导登录，这是转化点
+    if (/试用次数已用完|体验模式单次限/.test(e.message)) {
+      closeModal('confirm-modal');
+      openModal('login-view');
+      return;
+    }
     alert(e.message);
   }
 }
@@ -298,10 +442,61 @@ async function stopTask(id) {
   catch (e) { alert(e.message); }
 }
 
-async function renderNoteHtml(content) {
+// marked 默认放行原始 HTML。笔记正文来自「视频标题 + 模型输出」，标题不可信，
+// 原始 HTML 混进来后下载成 .html 打开就会执行，这里清掉危险标签和事件属性。
+function sanitizeNoteHtml(root) {
+  root.querySelectorAll('script, iframe, object, embed, form, link, meta, base').forEach(el => el.remove());
+  root.querySelectorAll('*').forEach(el => {
+    for (const attr of [...el.attributes]) {
+      const n = attr.name.toLowerCase();
+      if (n.startsWith('on')) el.removeAttribute(attr.name);
+      else if ((n === 'href' || n === 'src' || n === 'xlink:href') && /^\s*(javascript|data:text\/html)/i.test(attr.value)) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  });
+  return root;
+}
+
+/* 把笔记里引用的相对路径图片取回来。
+   为什么要取：图片存在 /data（没对外暴露），<img src="图表/..."> 直接访问是 404。
+   asBase64=true 用于下载（离线打开也能看），false 用于预览（blob URL）。 */
+async function inlineImagesInDom(root, taskId, asBase64) {
+  const imgs = [...root.querySelectorAll('img')];
+  await Promise.all(imgs.map(async img => {
+    const src = img.getAttribute('src') || '';
+    if (!src || /^(https?:|data:|blob:|\/)/i.test(src)) return;
+    try {
+      // marked 渲染时已经对中文路径做过一次编码（%E5%9B%BE...），
+      // 这里再 encodeURI 会变成 %25E5（二次编码）→ 后端 404。
+      // 用 new URL() 走浏览器自己的规范化：已编码的保持不变，未编码的补上编码。
+      const rel = new URL(src, location.href).pathname.replace(/^\/+/, '');
+      const r = await fetch('/api/task/' + taskId + '/asset/' + rel,
+                            { headers: { Authorization: 'Bearer ' + token } });
+      if (!r.ok) return;
+      const blob = await r.blob();
+      img.src = asBase64 ? await blobToDataUrl(blob) : URL.createObjectURL(blob);
+      img.classList.add('chart-thumb');   // 缩略图样式 + 可点击看大图
+    } catch (e) { /* 单张失败不影响其它 */ }
+  }));
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = reject;
+    fr.readAsDataURL(blob);
+  });
+}
+
+async function renderNoteHtml(content, taskId) {
   // 渲染 markdown + mermaid 到 HTML 字符串（下载用）
   const tmp = document.createElement('div');
   tmp.innerHTML = marked.parse(content || '');
+  sanitizeNoteHtml(tmp);
+  // 图表类笔记的图片是相对路径，下载前转成 data URI 内嵌，否则离线打开全是裂图
+  if (taskId) await inlineImagesInDom(tmp, taskId, true);
   const codes = tmp.querySelectorAll('pre code.language-mermaid');
   for (const code of codes) {
     try {
@@ -318,7 +513,7 @@ async function renderNoteHtml(content) {
 async function downloadTask(id, title) {
   try {
     const r = await api('/task/' + id + '/preview');
-    const body = await renderNoteHtml(r.content || '');
+    const body = await renderNoteHtml(r.content || '', id);
     const fullHtml = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -334,6 +529,7 @@ ul, ol { padding-left: 24px; }
 li { margin: 4px 0; }
 code { background: #f5f5f5; padding: 2px 6px; border-radius: 4px; font-size: 0.9em; }
 pre { background: #f8f8f8; padding: 14px; border-radius: 8px; overflow-x: auto; }
+img.chart-thumb { max-width: 49%; max-height: 240px; object-fit: cover; border-radius: 6px; display: inline-block; margin: 3px 1% 3px 0; vertical-align: top; }
 .mermaid-diagram { text-align: center; margin: 20px 0; }
 .mermaid-diagram svg { max-width: 100%; height: auto; }
 blockquote { border-left: 3px solid #ccc; margin: 12px 0; padding: 6px 14px; color: #555; background: #fafafa; }
@@ -360,7 +556,10 @@ async function togglePreview(id) {
   } else {
     try {
       const r = await api('/task/' + id + '/preview');
-      expandedPreview[id] = marked.parse(r.content || '');
+      const tmp = document.createElement('div');
+      tmp.innerHTML = marked.parse(r.content || '');
+      await inlineImagesInDom(tmp, id, false);   // 预览用 blob URL（图片在 /data，直接访问会 404）
+      expandedPreview[id] = tmp.innerHTML;
     } catch (e) { alert(e.message); return; }
   }
   renderTasks(lastTasks);
@@ -391,6 +590,16 @@ function checkConfirmTasks(tasks) {
   handledConfirmTasks.add(t.id);
   $('paid-video-msg').textContent = (t.message || '') + '。是否仍要转换试看片段？';
   openModal('paid-video-modal');
+}
+
+/* 从任务卡片直接确认待处理的付费视频任务（弹窗被关掉后的兜底入口） */
+async function confirmTaskFromCard(id) {
+  try {
+    await api('/task/' + id + '/confirm', { method: 'POST' });
+  } catch (e) {
+    alert(e.message);
+  }
+  refreshTasks();
 }
 
 async function confirmPaidVideo() {
@@ -427,7 +636,14 @@ function renderTasks(tasks) {
     if (meta.length) body += `<div class="task-meta">${meta.join(' · ')}</div>`;
     if (t.status === 'failed') body += `<div class="reason"><span>${escapeHtml(t.message)}</span></div>`;
     const actions = [];
-    if (t.status === 'running') actions.push(`<button class="btn btn-danger btn-sm" data-stop="${t.id}">停止</button>`);
+    if (t.status === 'waiting_confirm') {
+      // 待确认任务必须能在卡片上直接处理：弹窗被关掉后如果只剩弹窗一条路，
+      // 任务会一直卡在 waiting_confirm，用户既确认不了也停不掉。
+      actions.push(`<button class="btn btn-primary btn-sm" data-confirm="${t.id}">仍要转换</button>`);
+      actions.push(`<button class="btn btn-ghost btn-sm" data-stop="${t.id}">取消</button>`);
+    } else if (t.status === 'running') {
+      actions.push(`<button class="btn btn-danger btn-sm" data-stop="${t.id}">停止</button>`);
+    }
     if (t.has_file) {
       actions.push(`<button class="btn btn-ghost btn-sm" data-preview="${t.id}">${t.id in expandedPreview ? '收起预览' : '预览'}</button>`);
       actions.push(`<button class="btn btn-primary btn-sm" data-download="${t.id}">下载文档</button>`);
@@ -437,6 +653,7 @@ function renderTasks(tasks) {
     return `<div class="card task-card" data-id="${t.id}">${body}</div>`;
   }).join('');
   list.querySelectorAll('[data-stop]').forEach(b => b.addEventListener('click', () => stopTask(b.dataset.stop)));
+  list.querySelectorAll('[data-confirm]').forEach(b => b.addEventListener('click', () => confirmTaskFromCard(b.dataset.confirm)));
   list.querySelectorAll('[data-download]').forEach(b => b.addEventListener('click', () => {
     const t = tasks.find(x => x.id == b.dataset.download);
     downloadTask(b.dataset.download, t ? t.title : '');
@@ -444,6 +661,53 @@ function renderTasks(tasks) {
   list.querySelectorAll('[data-preview]').forEach(b => b.addEventListener('click', () => togglePreview(b.dataset.preview)));
   renderMermaidBlocks(list);
 }
+
+/* ---------- 图表大图查看 ---------- */
+// 附录里每张图的结构：<h3>标题</h3> <p>描述</p> <ul><li>图上标注…</li>…</ul> <p><img></p>
+// 点图时从它往前收集同一组内容，直到遇到上一张图或下一个二级标题。
+function chartInfoFromImg(img) {
+  const info = { title: '', desc: '', items: [] };
+  const stop = new Set(['IMG', 'H2']);
+  let el = (img.closest('p') || img).previousElementSibling;
+  while (el && !stop.has(el.tagName)) {
+    if (el.tagName === 'H3') info.title = el.textContent.trim();
+    else if (el.tagName === 'P' && !el.querySelector('img')) info.desc = el.textContent.trim();
+    else if (el.tagName === 'UL' || el.tagName === 'OL') {
+      info.items = [...el.querySelectorAll('li')].map(li => li.textContent.trim());
+    }
+    el = el.previousElementSibling;
+  }
+  return info;
+}
+
+function openChartLightbox(img) {
+  const info = chartInfoFromImg(img);
+  $('chart-lightbox-img').src = img.src;
+  $('chart-lightbox-img').alt = info.title || '';
+  const parts = [];
+  if (info.title) parts.push(`<h4>${escapeHtml(info.title)}</h4>`);
+  if (info.desc) parts.push(`<p>${escapeHtml(info.desc)}</p>`);
+  if (info.items.length) {
+    parts.push(`<ul>${info.items.map(i => `<li>${escapeHtml(i)}</li>`).join('')}</ul>`);
+  }
+  $('chart-lightbox-info').innerHTML = parts.join('');
+  $('chart-lightbox').classList.remove('hidden');
+}
+
+function closeChartLightbox() {
+  $('chart-lightbox').classList.add('hidden');
+  $('chart-lightbox-img').src = '';
+}
+
+// 事件委托：预览区每次重新渲染都会重建 DOM，绑在 document 上最省事
+document.addEventListener('click', e => {
+  const img = e.target.closest('.preview-box img.chart-thumb');
+  if (img) { openChartLightbox(img); return; }
+  if (e.target.id === 'chart-lightbox' || e.target.id === 'chart-lightbox-close') closeChartLightbox();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') closeChartLightbox();
+});
 
 async function renderMermaidBlocks(container) {
   if (typeof mermaid === 'undefined') return;
@@ -462,6 +726,129 @@ async function renderMermaidBlocks(container) {
       // 渲染失败，保留原始代码块
     }
   }
+}
+
+/* ---------- B站 cookie 状态 + 扫码登录 ---------- */
+async function loadBiliStatus() {
+  try {
+    biliStatus = await api('/bili/cookie-status');
+  } catch (e) { biliStatus = null; }
+  updateBiliButton();
+  return biliStatus;
+}
+
+function updateBiliButton() {
+  const dot = $('bili-cookie-dot'), text = $('bili-cookie-text');
+  if (!dot) return;
+  if (biliStatus && biliStatus.logged_in) {
+    dot.className = 'cookie-dot ok';
+    text.textContent = 'B站可用';
+    $('bili-cookie-btn').title = biliStatus.source === 'user'
+      ? ('已登录你的 B站：' + (biliStatus.uname || '')) : '官方共享账号可用';
+  } else {
+    dot.className = 'cookie-dot bad';
+    text.textContent = 'B站失效';
+    $('bili-cookie-btn').title = 'B站 cookie 已失效，点击登录';
+  }
+}
+
+function openBiliLogin(withContinue) {
+  biliContinuePending = !!withContinue;
+  $('bili-modal-title').textContent = withContinue ? 'B站 cookie 已失效' : '登录 B站 账号';
+  $('bili-modal-desc').textContent = withContinue
+    ? '充电/付费视频可能无法完整转换。扫码登录你自己的 B站 账号后即可继续，或点「仍然继续」直接转换。'
+    : '默认使用官方共享账号。登录你自己的 B站 账号后，可完整转换你已购买的付费/充电视频。';
+  $('bili-continue-btn').classList.toggle('hidden', !withContinue);
+  $('bili-clear-btn').classList.toggle('hidden', !(biliStatus && biliStatus.source === 'user'));
+  openModal('bili-login-modal');
+  startBiliQr();
+}
+
+async function startBiliQr() {
+  stopBiliQr();
+  const img = $('bili-qr-img'), msg = $('bili-qr-msg');
+  img.src = '';
+  biliQrUrl = '';
+  msg.textContent = '生成二维码中...';
+  $('bili-mobile-actions').classList.toggle('hidden', !isMobile());
+  try {
+    const r = await api('/bili/qrcode/generate', { method: 'POST', body: JSON.stringify({}) });
+    biliQrKey = r.qrcode_key;
+    biliQrUrl = r.url || '';
+    img.src = r.qr_data_url;
+    msg.textContent = isMobile() ? '点下方按钮一键登录，或用其他设备扫码' : '请用手机 B站 App 扫码';
+    img.style.cursor = biliQrUrl ? 'pointer' : 'default';
+    img.onclick = () => { if (biliQrUrl) openBiliApp(); };
+    biliQrTimer = setInterval(pollBiliQr, 2000);
+  } catch (e) {
+    msg.textContent = '生成失败：' + e.message;
+  }
+}
+
+function isMobile() {
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.innerWidth < 600;
+}
+
+function openBiliApp() {
+  if (!biliQrUrl) return;
+  // 用 window.open 保留当前页（轮询继续），尝试调起 B站 App
+  const w = window.open(biliQrUrl, '_blank');
+  if (!w) {
+    // 被拦截时退化为当前页跳转（会离开页面；App 确认后轮询会中断，需返回后重新打开）
+    window.location.href = biliQrUrl;
+  }
+}
+
+function saveQr() {
+  const img = $('bili-qr-img');
+  if (!img.src || !img.src.startsWith('data:image')) { $('bili-qr-msg').textContent = '二维码尚未生成'; return; }
+  const a = document.createElement('a');
+  a.href = img.src;
+  a.download = 'bili-login-qr.png';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+async function pollBiliQr() {
+  const msg = $('bili-qr-msg');
+  try {
+    const r = await api('/bili/qrcode/poll?qrcode_key=' + encodeURIComponent(biliQrKey));
+    if (r.status === 'pending') { msg.textContent = '请用手机 B站 App 扫码'; }
+    else if (r.status === 'scanned') { msg.textContent = '已扫码，请在手机上确认'; }
+    else if (r.status === 'expired') { msg.textContent = '二维码已过期，重新生成中...'; startBiliQr(); }
+    else if (r.status === 'confirmed') {
+      msg.textContent = '✅ ' + r.message;
+      stopBiliQr();
+      await loadBiliStatus();
+      const wasContinue = biliContinuePending;
+      biliContinuePending = false;
+      closeModal('bili-login-modal');
+      if (wasContinue) doStartConvert();
+    } else { msg.textContent = r.message || '登录失败'; }
+  } catch (e) { msg.textContent = '轮询失败，请重试'; }
+}
+
+function stopBiliQr() {
+  if (biliQrTimer) { clearInterval(biliQrTimer); biliQrTimer = null; }
+}
+
+async function clearBiliLogin() {
+  try {
+    await api('/bili/cookie/clear', { method: 'POST' });
+    stopBiliQr();
+    $('bili-qr-img').src = '';
+    $('bili-qr-msg').textContent = '已退出 B站 登录，回退到官方共享账号';
+    await loadBiliStatus();
+    $('bili-clear-btn').classList.add('hidden');
+  } catch (e) { alert(e.message); }
+}
+
+function continueConvertAnyway() {
+  stopBiliQr();
+  biliContinuePending = false;
+  closeModal('bili-login-modal');
+  doStartConvert();
 }
 
 /* ---------- 充值 ---------- */
@@ -567,7 +954,13 @@ async function resumePendingOrder() {
 
 /* ---------- 弹窗 ---------- */
 function openModal(id) { $(id).classList.add('show'); }
-function closeModal(id) { $(id).classList.remove('show'); }
+function closeModal(id) {
+  $(id).classList.remove('show');
+  // 付费确认弹窗用 ✕ 或点遮罩关掉时，必须清掉「当前待确认任务」。
+  // 否则 checkConfirmTasks 会一直卡在开头的 if (confirmingTaskId) return，
+  // 之后新转换的任务即使进入 waiting_confirm 也不会再弹窗（表现为「待确认」永远没反应）。
+  if (id === 'paid-video-modal') confirmingTaskId = null;
+}
 
 async function openLegal(type) {
   const titles = { terms: '用户协议', privacy: '隐私政策' };
@@ -610,6 +1003,15 @@ document.addEventListener('DOMContentLoaded', () => {
   $('login-btn').addEventListener('click', login);
   $('send-code-btn').addEventListener('click', sendCode);
   $('logout-btn').addEventListener('click', () => doLogout(true));
+  $('bili-cookie-btn').addEventListener('click', () => {
+    // 体验账户用的是共享 cookie，不能扫码覆盖；引导先登录
+    if (!token) { openModal('login-view'); return; }
+    openBiliLogin(false);
+  });
+  $('bili-continue-btn').addEventListener('click', continueConvertAnyway);
+  $('bili-clear-btn').addEventListener('click', clearBiliLogin);
+  $('bili-open-app-btn').addEventListener('click', openBiliApp);
+  $('bili-save-qr-btn').addEventListener('click', saveQr);
   $('start-btn').addEventListener('click', startConvert);
   $('confirm-convert-btn').addEventListener('click', confirmConvert);
   $('paid-video-confirm').addEventListener('click', confirmPaidVideo);
@@ -617,6 +1019,8 @@ document.addEventListener('DOMContentLoaded', () => {
   $('recharge-btn').addEventListener('click', openRecharge);
   $('pay-btn').addEventListener('click', pay);
   $('manage-tags-btn').addEventListener('click', openTagsModal);
+  $('preview-preset-btn').addEventListener('click', () => previewPreset(false));
+  $('preview-refresh-btn').addEventListener('click', () => previewPreset(true));
   $('new-tag-btn').addEventListener('click', () => $('new-tag-form').classList.toggle('hidden'));
   $('cancel-new-tag').addEventListener('click', () => $('new-tag-form').classList.add('hidden'));
   $('save-new-tag').addEventListener('click', createNewTag);
@@ -661,6 +1065,11 @@ document.addEventListener('DOMContentLoaded', () => {
   $('phone-input').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
   $('url-input').addEventListener('keydown', e => { if (e.key === 'Enter') startConvert(); });
 
-  // 已有 token → 直接进主界面
-  if (token) enterMain();
+  // 不论是否登录都直接进主界面：未登录 = 体验账户（2 次）
+  enterMain();
+
+  // 点头像：游客打开登录弹窗；已登录保持原行为
+  $('avatar').addEventListener('click', () => {
+    if (!token) openModal('login-view');
+  });
 });

@@ -12,8 +12,15 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
+# Playwright + Chromium：抖音的内容接口要求带真实浏览器生成的 cookie，
+# 无头浏览器只在 cookie 失效时跑一次，不常驻。
+# 注意：Chromium 从 Microsoft CDN 下载，国内直连极慢或超时，走 npmmirror 镜像。
+ENV PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN playwright install --with-deps chromium && rm -rf /var/lib/apt/lists/*
+
 # 复制代码
-COPY video_to_note.py db.py payment.py sms.py metrics.py service.py main.py stats.py ./
+COPY video_to_note.py douyin.py extract_charts.py analyze_charts.py integrate_charts.py db.py payment.py sms.py metrics.py service.py main.py stats.py ./
 COPY docs/ ./docs/
 COPY static/ ./static/
 

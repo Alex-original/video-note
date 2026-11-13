@@ -6,12 +6,17 @@
 import hashlib
 import math
 import os
+import re
 import secrets
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import func, or_, text
+from sqlalchemy.exc import IntegrityError
+
 import db
+import douyin
 import payment
 import sms
 import video_to_note as vn
@@ -21,12 +26,19 @@ MAX_CONCURRENT = 4
 PRICE_PER_UNIT = 0.6  # 元
 UNIT_SECONDS = 900  # 15 分钟
 SESSION_TTL_SECONDS = 7 * 24 * 3600  # 会话 7 天
-INITIAL_BALANCE = 1.8  # 新用户赠送初始余额（测试期）
+INITIAL_BALANCE = 0.0  # 登录不再送钱；改为送 1 次免费转换（见 LOGIN_FREE_QUOTA）
+# ---- 体验账户 ----
+GUEST_QUOTA = 2              # 每个游客总共 2 次（一次性，不重置）
+GUEST_IP_QUOTA = 6           # 同一 IP 下所有游客的总用量上限（≈3 个浏览器）
+GUEST_MAX_DURATION = 2 * 3600  # 体验模式单次最长 2 小时
+LOGIN_FREE_QUOTA = 1         # 登录后赠送 1 次免费转换
 STALE_SECONDS = 600  # running 超时判定为 interrupted
 # 充值白名单：存数据库 recharge_whitelist 表；环境变量仅作首次启动的种子（表为空时写入）
 RECHARGE_WHITELIST_ENV = [p.strip() for p in os.getenv("RECHARGE_WHITELIST", "").split(",") if p.strip()]
 
 BJT = timezone(timedelta(hours=8))
+# advisory lock 只有 PostgreSQL 有；本地用 SQLite 跑测试时跳过（不影响被测逻辑）
+_IS_POSTGRES = db.engine.dialect.name == "postgresql"
 
 
 class ServiceError(Exception):
@@ -93,17 +105,25 @@ def _uniquify_note_path(path, page_numbers, merge_prompt):
 
 
 # ---------- 任务持久化 ----------
-def _create_task(user_id, title, message, bvid="", page_key="", prompt_hash=""):
-    session = db.get_session()
+def _create_task(user_id, title, message, bvid="", page_key="", prompt_hash="",
+                 preset_name="", platform="bilibili", session=None):
+    """建任务。传入 session 时用调用方的事务（去重锁需要检查与建任务同事务）。"""
+    own = session is None
+    session = session or db.get_session()
     try:
         task = db.Task(user_id=user_id, title=title, status="running", message=message,
                        result_file="", cost=0.0, created_at=time.time(), updated_at=time.time(),
-                       bvid=bvid, page_key=page_key, prompt_hash=prompt_hash)
+                       platform=platform, bvid=bvid, page_key=page_key, prompt_hash=prompt_hash,
+                       preset_name=preset_name)
         session.add(task)
-        session.commit()
-        return task.id
+        session.flush()  # 拿到 id，但不提交——提交交给调用方（锁内）
+        task_id = task.id
+        if own:
+            session.commit()
+        return task_id
     finally:
-        session.close()
+        if own:
+            session.close()
 
 
 def _update_task(task_id, **kwargs):
@@ -127,11 +147,13 @@ def _count_running():
         session.close()
 
 
-def _find_completed_note(user_id, bvid, page_key, prompt_hash):
-    session = db.get_session()
+def _find_completed_note(user_id, platform, bvid, page_key, prompt_hash, session=None):
+    own = session is None
+    session = session or db.get_session()
     try:
         task = (session.query(db.Task)
                 .filter(db.Task.user_id == user_id,
+                        db.Task.platform == platform,
                         db.Task.bvid == bvid,
                         db.Task.page_key == page_key,
                         db.Task.prompt_hash == prompt_hash,
@@ -142,21 +164,31 @@ def _find_completed_note(user_id, bvid, page_key, prompt_hash):
             return task.result_file
         return None
     finally:
-        session.close()
+        if own:
+            session.close()
 
 
-def _has_running_same(user_id, bvid, page_key, prompt_hash):
-    session = db.get_session()
+def _has_running_same(user_id, platform, bvid, page_key, prompt_hash, session=None):
+    own = session is None
+    session = session or db.get_session()
     try:
         return session.query(db.Task).filter(
             db.Task.user_id == user_id,
+            db.Task.platform == platform,
             db.Task.bvid == bvid,
             db.Task.page_key == page_key,
             db.Task.prompt_hash == prompt_hash,
             db.Task.status == "running",
         ).count() > 0
     finally:
-        session.close()
+        if own:
+            session.close()
+
+
+def _dedup_lock_key(user_id, platform, bvid, page_key, prompt_hash):
+    """把去重键压成一个 pg_advisory_xact_lock 用的 64 位整数。"""
+    raw = f"{user_id}|{platform}|{bvid}|{page_key}|{prompt_hash}".encode("utf-8")
+    return int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), "big", signed=True)
 
 
 # ---------- 计费 ----------
@@ -167,15 +199,17 @@ def calc_amount(duration_seconds):
     return round(units * PRICE_PER_UNIT, 2)
 
 
-def _get_balance(user_id):
+def _get_balance(user_id, session=None):
     if not user_id:
         return 0.0
-    session = db.get_session()
+    own = session is None
+    session = session or db.get_session()
     try:
         user = session.get(db.User, user_id)
         return user.balance if user else 0.0
     finally:
-        session.close()
+        if own:
+            session.close()
 
 
 def _charge(user_id, task_id, amount):
@@ -281,6 +315,40 @@ def admin_update_row(table, row_id, updates):
         session.close()
 
 
+def admin_task_file(task_id):
+    """管理端下载某任务的笔记文件。返回 (磁盘路径, 建议的下载文件名)。
+
+    只认库里存的 result_file，并且校验它确实落在数据目录内（防越权读任意文件）。
+    """
+    session = db.get_session()
+    try:
+        task = session.get(db.Task, task_id)
+        if not task or not task.result_file:
+            raise ServiceError("该任务没有可下载的文档", status_code=404)
+        path = task.result_file
+        title = task.title or ""
+        page_key = task.page_key or ""
+        preset = task.preset_name or ""
+    finally:
+        session.close()
+    real = os.path.realpath(path)
+    root = os.path.realpath(OUTDIR)
+    if not real.startswith(root + os.sep) or not os.path.exists(real):
+        raise ServiceError("文档不存在或已被清理", status_code=404)
+
+    # 磁盘上的文件名带 __p1__6bbbdd 这种内部去重后缀，给人看不友好。
+    # 下载时换成「标题_P分P_标签.md」，管理员一眼认出是哪个视频哪个标签。
+    def clean(s):
+        return re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", s).strip()
+
+    bits = [clean(title) or f"task_{task_id}"]
+    if page_key:
+        bits.append("P" + page_key.replace(",", "-"))
+    if preset:
+        bits.append(clean(preset))
+    return real, "_".join(bits) + ".md"
+
+
 def admin_adjust_balance(phone, delta):
     """管理员手动调整余额（正=加，负=减），写 billing 流水。"""
     phone = (phone or "").strip()
@@ -336,6 +404,7 @@ def update_bili_cookie(cookie_text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(cookie_text)
+    invalidate_bili_status_cache()
     uname = _verify_bili_login(path)
     if uname:
         return {"ok": True, "message": f"已更新，当前登录账号：{uname}"}
@@ -366,6 +435,410 @@ def _verify_bili_login(cookie_path):
         return None
 
 
+def _check_bili_login_state(cookie_path):
+    """检查 cookie 登录态，区分「明确未登录」与「检查失败」。返回 (state, uname)，state ∈ ok/invalid/error。"""
+    try:
+        import requests
+        cookies = {}
+        for line in open(cookie_path, encoding="utf-8"):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                cookies[parts[5]] = parts[6]
+        r = requests.get("https://api.bilibili.com/x/web-interface/nav",
+                         cookies=cookies,
+                         headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com"},
+                         timeout=10)
+        data = r.json().get("data", {})
+        if data.get("isLogin"):
+            return "ok", data.get("uname") or str(data.get("mid"))
+        return "invalid", None
+    except Exception:
+        return "error", None
+
+
+# ---------- B站 扫码登录 + 登录态检测 ----------
+_BILI_STATUS_CACHE = {"logged_in": None, "uname": "", "checked_at": 0, "state": "error"}
+_BILI_STATUS_LOCK = threading.Lock()
+BILI_CHECK_INTERVAL = 6 * 3600  # 后台定时检查间隔（6 小时）
+BILI_STATUS_TTL = 300  # 登录态缓存有效期（5 分钟）
+COOKIE_ALERT_PHONE = os.getenv("COOKIE_ALERT_PHONE", "").strip()  # 失效时短信通知的管理员手机号
+COOKIE_ALERT_INTERVAL = 24 * 3600  # 同一失效期间短信提醒的最小间隔（1 天）
+_cookie_alert_last_ts = 0  # 上次发送 cookie 失效短信的时间戳
+
+
+def bili_qr_generate():
+    """生成 B站 扫码登录二维码。返回 (qrcode_key, url)。"""
+    import requests
+    r = requests.get(
+        "https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com"},
+        timeout=15,
+    )
+    data = r.json()
+    if data.get("code") != 0 or not data.get("data"):
+        raise ServiceError(f"生成二维码失败：{data.get('message', '未知错误')}")
+    return data["data"]["qrcode_key"], data["data"]["url"]
+
+
+def _extract_auth_from_poll(r, data):
+    """从扫码确认响应提取登录 cookie（兼容新旧格式）。返回 {name: value}。"""
+    cookies = {}
+    # 1. Set-Cookie 响应头（新版：cookie 直接由响应头下发）
+    for c in r.cookies:
+        if c.name and c.value:
+            cookies[c.name] = c.value
+    # 2. JSON body 里的 cookie_info.cookies 数组（新版）
+    cookie_info = data.get("cookie_info") or {}
+    for c in cookie_info.get("cookies") or []:
+        name = c.get("name"); value = c.get("value")
+        if name and value:
+            cookies[name] = value
+    # 3. 旧版：crossDomain url 的查询参数里带 SESSDATA 等
+    if data.get("url"):
+        for k, v in _parse_qr_confirm_url(data["url"]).items():
+            cookies[k] = v
+    return cookies
+
+
+def bili_qr_poll(qrcode_key):
+    """轮询扫码状态。返回 (status, message, auth)；确认成功时 auth 为解析出的 cookie dict，不写文件。"""
+    import requests
+    r = requests.get(
+        "https://passport.bilibili.com/x/passport-login/web/qrcode/poll",
+        params={"qrcode_key": qrcode_key},
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://passport.bilibili.com/login",
+                 "Cookie": "SESSDATA="},
+        timeout=15,
+    )
+    data = r.json().get("data") or {}
+    code = data.get("code")
+    if code == 86101:
+        return "pending", "未扫码", None
+    if code == 86090:
+        return "scanned", "已扫码，请在手机上确认", None
+    if code == 86038:
+        return "expired", "二维码已过期，请重新生成", None
+    if code == 0:
+        auth = _extract_auth_from_poll(r, data)
+        if auth.get("SESSDATA"):
+            return "confirmed", "确认成功", auth
+        print(f"[B站扫码] 确认成功但未解析到 cookie，data={data}", flush=True)
+        print(f"[B站扫码] Set-Cookie={dict(r.cookies)}", flush=True)
+        return "error", "确认成功但未解析到 SESSDATA", None
+    return "error", data.get("message") or "扫码失败", None
+
+
+def admin_bili_qr_poll(qrcode_key):
+    """管理员扫码登录轮询：确认成功后写全局 cookie 文件。"""
+    status, message, auth = bili_qr_poll(qrcode_key)
+    if status == "confirmed":
+        _write_bili_cookie_from_qr(auth)
+        invalidate_bili_status_cache()
+        uname = _verify_bili_login(vn.BILI_COOKIES_FILE)
+        message = f"登录成功：{uname}" if uname else "登录成功"
+    return status, message
+
+
+def user_bili_qr_poll(user_id, qrcode_key):
+    """用户扫码登录轮询：确认成功后保存到该用户。"""
+    status, message, auth = bili_qr_poll(qrcode_key)
+    if status == "confirmed":
+        save_user_bili_cookie(user_id, auth)
+        uname = _verify_bili_login(_user_bili_cookie_path(user_id))
+        message = f"登录成功：{uname}" if uname else "登录成功"
+    return status, message
+
+
+def _parse_qr_confirm_url(url):
+    """从确认后的 crossDomain URL 解析登录 cookie（保留 URL 编码原样）。"""
+    from urllib.parse import urlparse
+    result = {}
+    for pair in urlparse(url).query.split("&"):
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            result[k] = v
+    return result
+
+
+def _read_device_cookies(path):
+    """从现有 cookie 文件读设备指纹 cookie（buvid3/buvid4/b_nut/_uuid/buvid_fp）。"""
+    device = {}
+    try:
+        for line in open(path, encoding="utf-8"):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7 and parts[0] == ".bilibili.com" and parts[5] in (
+                    "buvid3", "buvid4", "b_nut", "_uuid", "buvid_fp"):
+                device[parts[5]] = parts[6]
+    except Exception:
+        pass
+    return device
+
+
+def _fetch_buvid():
+    """从 B站 finger/spi 接口取 buvid3/buvid4（WBI 反爬必需，缺失时兜底）。"""
+    import requests
+    try:
+        r = requests.get("https://api.bilibili.com/x/frontend/finger/spi",
+                         headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com"},
+                         timeout=10)
+        d = r.json().get("data", {}) or {}
+        return {"buvid3": d.get("b_3", ""), "buvid4": d.get("b_4", "")}
+    except Exception:
+        return {}
+
+
+def _build_bili_cookie_text(auth, existing_path=None):
+    """根据扫码登录结果构建 Netscape cookie 文本（认证 cookie + 设备指纹）。"""
+    device = {}
+    if existing_path:
+        device = _read_device_cookies(existing_path)
+    for k, v in _fetch_buvid().items():
+        if v:
+            device[k] = v
+
+    expires = auth.get("Expires") or "1800000000"
+    lines = ["# Netscape HTTP Cookie File", "# 由扫码登录生成"]
+    for name in ("buvid3", "buvid4", "b_nut", "_uuid", "buvid_fp"):
+        val = device.get(name)
+        if val:
+            lines.append(f".bilibili.com\tTRUE\t/\tTRUE\t{expires}\t{name}\t{val}")
+    for name in ("SESSDATA", "DedeUserID", "DedeUserID__ckMd5", "bili_jct"):
+        val = auth.get(name)
+        if val:
+            lines.append(f".bilibili.com\tTRUE\t/\tTRUE\t{expires}\t{name}\t{val}")
+    return "\n".join(lines) + "\n"
+
+
+def _write_bili_cookie_from_qr(auth):
+    """管理员扫码登录：写全局 cookie 文件。"""
+    path = vn.BILI_COOKIES_FILE
+    if not path:
+        raise ServiceError("服务端未配置 BILI_COOKIES_FILE 路径")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    text = _build_bili_cookie_text(auth, existing_path=path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def _user_bili_cookie_path(user_id):
+    """该用户自己的 B站 cookie 文件路径。"""
+    return os.path.join(OUTDIR, str(user_id), "user_bili_cookie.txt")
+
+
+def save_user_bili_cookie(user_id, auth):
+    """用户扫码登录：保存 cookie 文本到 DB，并写 per-user 文件供 yt-dlp 使用。"""
+    text = _build_bili_cookie_text(auth, existing_path=vn.BILI_COOKIES_FILE)
+    session = db.get_session()
+    try:
+        user = session.get(db.User, user_id)
+        if not user:
+            raise ServiceError("用户不存在", status_code=404)
+        user.bili_cookie = text
+        session.commit()
+    finally:
+        session.close()
+    path = _user_bili_cookie_path(user_id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def clear_user_bili_cookie(user_id):
+    """用户退出自己的 B站 登录，回退到共享 cookie。"""
+    session = db.get_session()
+    try:
+        user = session.get(db.User, user_id)
+        if user:
+            user.bili_cookie = ""
+            session.commit()
+    finally:
+        session.close()
+    path = _user_bili_cookie_path(user_id)
+    if os.path.exists(path):
+        os.remove(path)
+    return {"ok": True}
+
+
+# ---------- 抖音 cookie（全局共享，不分用户）----------
+# 抖音的 cookie 是匿名的、不绑账号也不绑 IP，所有用户共用一份即可，
+# 所以这里没有 B站 那套 per-user 的复杂度。
+def _douyin_browser_available():
+    """自动刷新能不能用：装了 playwright 且浏览器已下载。"""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False
+    try:
+        with sync_playwright() as p:
+            return os.path.exists(p.chromium.executable_path)
+    except Exception:
+        return False
+
+
+def douyin_cookie_status():
+    """抖音 cookie 状态，给后台看。
+
+    只做本地判断（文件在不在、关键字段全不全），不额外发请求——
+    真正的失效检测发生在解析时，那时会自动刷新。
+    """
+    cookies = douyin.load_cookies()
+    state = "missing"
+    if cookies:
+        state = "ok" if douyin.cookies_look_valid(cookies) else "invalid"
+    return {
+        "state": state,
+        "count": len(cookies),
+        "has_s_v_web_id": bool(cookies.get("s_v_web_id")),
+        "has_ttwid": bool(cookies.get("ttwid")),
+        "updated_at": os.path.getmtime(douyin.DOUYIN_COOKIES_FILE)
+                      if os.path.exists(douyin.DOUYIN_COOKIES_FILE) else 0,
+        "browser_available": _douyin_browser_available(),
+    }
+
+
+def update_douyin_cookie(text):
+    """手动粘贴抖音 cookie（兜底路径）。
+
+    两种格式都收：浏览器 F12 复制的请求头格式，和 Netscape 文件格式。
+    """
+    cookies = douyin.parse_cookie_text(text)
+    if not cookies:
+        raise ServiceError("没能从这段文本里解析出 cookie，请检查是否复制完整")
+    if not douyin.cookies_look_valid(cookies):
+        raise ServiceError("这段 cookie 里缺少 s_v_web_id / ttwid，解析抖音时会失败")
+    douyin.save_cookies(cookies)
+    return {"ok": True, "count": len(cookies), "message": f"已保存 {len(cookies)} 个 cookie"}
+
+
+def refresh_douyin_cookie():
+    """手动触发一次浏览器刷新（后台按钮）。"""
+    try:
+        cookies = douyin.ensure_cookies(force=True)
+    except douyin.DouyinError as e:
+        raise ServiceError(str(e), status_code=502)
+    return {"ok": True, "count": len(cookies),
+            "message": f"已通过浏览器获取 {len(cookies)} 个 cookie"}
+
+
+def get_effective_bili_cookie(user_id):
+    """返回该用户生效的 cookie 文件路径；无则返回 None（走共享）。"""
+    session = db.get_session()
+    try:
+        user = session.get(db.User, user_id)
+        text = (user.bili_cookie or "").strip() if user else ""
+    finally:
+        session.close()
+    if not text:
+        return None
+    path = _user_bili_cookie_path(user_id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return path
+
+
+def check_user_bili_status(user_id):
+    """返回该用户当前生效 cookie 的登录态：{logged_in, uname, source, state}。
+
+    state ∈ ok / invalid / error（error=检查失败/超时，前端不据此提示，避免误报）。
+    """
+    cookie_file = get_effective_bili_cookie(user_id)
+    if cookie_file:
+        state, uname = _check_bili_login_state(cookie_file)
+        return {"logged_in": state == "ok", "uname": uname or "", "source": "user", "state": state}
+    state, uname = _check_bili_login_state(vn.BILI_COOKIES_FILE)
+    return {"logged_in": state == "ok", "uname": uname or "", "source": "shared", "state": state}
+
+
+def invalidate_bili_status_cache():
+    """共享 cookie 变更后清空登录态缓存，让状态立即可见。"""
+    global _BILI_STATUS_CACHE
+    with _BILI_STATUS_LOCK:
+        _BILI_STATUS_CACHE = {"logged_in": None, "uname": "", "checked_at": 0, "state": "error"}
+
+
+def check_bili_login_status(force=False):
+    """检查 B站 共享 cookie 登录态（带缓存）。返回 dict：{logged_in, uname, checked_at, state}。
+
+    state ∈ ok / invalid / error（error=检查失败/超时）。
+    """
+    global _BILI_STATUS_CACHE
+    now = time.time()
+    with _BILI_STATUS_LOCK:
+        cached = dict(_BILI_STATUS_CACHE)
+    if not force and cached.get("logged_in") is not None and now - cached["checked_at"] < BILI_STATUS_TTL:
+        return cached
+    state, uname = _check_bili_login_state(vn.BILI_COOKIES_FILE)
+    status = {"logged_in": state == "ok", "uname": uname or "", "checked_at": now, "state": state}
+    with _BILI_STATUS_LOCK:
+        _BILI_STATUS_CACHE = status
+    return dict(status)
+
+
+def _bili_status_worker():
+    """后台线程：定时检查 B站 登录态，失效时短信通知管理员（限频）。"""
+    global _cookie_alert_last_ts
+    while True:
+        time.sleep(BILI_CHECK_INTERVAL)
+        try:
+            status = check_bili_login_status(force=True)
+            if status["logged_in"]:
+                # 恢复后重置，下次失效能立即提醒
+                _cookie_alert_last_ts = 0
+                continue
+            now = time.time()
+            if COOKIE_ALERT_PHONE and now - _cookie_alert_last_ts > COOKIE_ALERT_INTERVAL:
+                _cookie_alert_last_ts = now
+                ok, msg = sms.send_cookie_alert(COOKIE_ALERT_PHONE)
+                if ok:
+                    print(f"[B站登录态] Cookie 已失效，已短信通知 {COOKIE_ALERT_PHONE}", flush=True)
+                else:
+                    print(f"[B站登录态] Cookie 已失效，短信通知失败：{msg}", flush=True)
+            else:
+                print("[B站登录态] Cookie 已失效，请及时扫码登录", flush=True)
+        except Exception as e:
+            print(f"[B站登录态] 检查失败: {e}", flush=True)
+
+
+def start_bili_status_worker():
+    """启动 B站 登录态定时检查线程（幂等）。"""
+    for t in threading.enumerate():
+        if t.name == "bili-status-worker":
+            return
+    t = threading.Thread(target=_bili_status_worker, name="bili-status-worker", daemon=True)
+    t.start()
+
+
+# ---------- 短信送达回执 ----------
+SMS_DELIVERY_CHECK_INTERVAL = 20  # 秒
+
+
+def _sms_delivery_worker():
+    """后台线程：回填验证码的运营商回执时间（看板「验证码」表能看到送达耗时）。"""
+    while True:
+        time.sleep(SMS_DELIVERY_CHECK_INTERVAL)
+        try:
+            n = sms.check_pending_deliveries()
+            if n:
+                print(f"[短信回执] 回填 {n} 条送达状态", flush=True)
+        except Exception as e:
+            print(f"[短信回执] 检查失败: {e}", flush=True)
+
+
+def start_sms_delivery_worker():
+    """启动短信送达回执线程（幂等）。"""
+    for t in threading.enumerate():
+        if t.name == "sms-delivery-worker":
+            return
+    threading.Thread(target=_sms_delivery_worker, name="sms-delivery-worker", daemon=True).start()
+
+
 # ---------- 登录 ----------
 def send_code(phone):
     ok, msg = sms.send_code(phone)
@@ -374,7 +847,25 @@ def send_code(phone):
     return msg
 
 
-def login(phone, code):
+def _merge_guest_tasks(session, guest_id, user_id):
+    """把游客转的任务迁到登录账号。
+
+    逐条用 SAVEPOINT：撞 uniq_task_running（同一视频已有进行中任务）时只跳过那一条，
+    不能整批回滚把前面的也丢掉。
+    """
+    moved = 0
+    for t in session.query(db.Task).filter(db.Task.user_id == guest_id).all():
+        try:
+            with session.begin_nested():
+                t.user_id = user_id
+            moved += 1
+        except IntegrityError:
+            continue
+    session.commit()
+    return moved
+
+
+def login(phone, code, guest_key=""):
     phone = (phone or "").strip()
     code = (code or "").strip()
     if not phone:
@@ -390,10 +881,21 @@ def login(phone, code):
     try:
         user = session.query(db.User).filter(db.User.phone == phone).first()
         if not user:
-            user = db.User(phone=phone, balance=INITIAL_BALANCE, created_at=time.time())
+            # 新用户：不送钱，送 1 次免费转换
+            user = db.User(phone=phone, balance=INITIAL_BALANCE,
+                           free_quota=LOGIN_FREE_QUOTA, created_at=time.time())
             session.add(user)
             session.commit()
         user_id = user.id
+        # 把当前浏览器的游客任务合并到登录账号
+        guest_key = (guest_key or "").strip()
+        if guest_key:
+            guest = (session.query(db.User)
+                     .filter(db.User.guest_key == guest_key,
+                             db.User.is_guest == True,
+                             db.User.id != user_id).first())
+            if guest:
+                _merge_guest_tasks(session, guest.id, user_id)
     finally:
         session.close()
 
@@ -401,7 +903,110 @@ def login(phone, code):
     whitelist = _get_recharge_whitelist()
     blacklist = _get_recharge_blacklist()
     can_recharge = phone not in blacklist and (not whitelist or phone in whitelist)
-    return {"token": token, "phone": phone, "can_recharge": can_recharge}
+    q = guest_quota_info(user_id) or {}
+    return {"token": token, "phone": phone, "can_recharge": can_recharge,
+            "free_quota": q.get("free_quota", 0), "balance": q.get("balance", 0.0)}
+
+
+# ---------- 体验账户（游客）----------
+def get_or_create_guest(guest_key, ip):
+    """按浏览器标识找游客账户；没有就建。
+
+    IP 只是辅助防刷：同一 IP 下所有游客的总用量达到 GUEST_IP_QUOTA 后，
+    新的浏览器标识也不再发放配额（清缓存重刷会被拦住）。
+    """
+    guest_key = (guest_key or "").strip()
+    if not guest_key:
+        raise ServiceError("缺少游客标识", status_code=400)
+    session = db.get_session()
+    try:
+        user = session.query(db.User).filter(db.User.guest_key == guest_key,
+                                             db.User.is_guest == True).first()
+        if user:
+            return user.id
+        if ip:
+            used = (session.query(func.coalesce(func.sum(db.User.quota_used), 0))
+                    .filter(db.User.ip == ip, db.User.is_guest == True).scalar())
+            if used >= GUEST_IP_QUOTA:
+                raise ServiceError("当前网络的试用次数已用完，请登录后继续使用", status_code=403)
+        user = db.User(phone=None, balance=0.0, created_at=time.time(),
+                       guest_key=guest_key, ip=ip or "", is_guest=True,
+                       quota_total=GUEST_QUOTA, quota_used=0, free_quota=0)
+        session.add(user)
+        session.commit()
+        return user.id
+    finally:
+        session.close()
+
+
+def is_guest(user_id):
+    session = db.get_session()
+    try:
+        u = session.get(db.User, user_id)
+        return bool(u and u.is_guest)
+    finally:
+        session.close()
+
+
+def _guest_can_convert(user_id, session):
+    """游客配额检查：已成功 + 进行中的任务 < 总配额。
+
+    把进行中也算进去，避免同时提交 3 个任务超额。
+    """
+    user = session.get(db.User, user_id)
+    if not user or not user.is_guest:
+        return True
+    running = (session.query(db.Task)
+               .filter(db.Task.user_id == user_id,
+                       db.Task.status.in_(("running", "waiting_confirm")))
+               .count())
+    return (user.quota_used or 0) + running < (user.quota_total or GUEST_QUOTA)
+
+
+def _consume_guest_quota(user_id):
+    session = db.get_session()
+    try:
+        u = session.get(db.User, user_id)
+        if u and u.is_guest:
+            u.quota_used = (u.quota_used or 0) + 1
+            session.commit()
+    finally:
+        session.close()
+
+
+def _has_free_quota(user_id, session):
+    u = session.get(db.User, user_id)
+    return bool(u and (u.free_quota or 0) > 0)
+
+
+def _consume_free_quota(user_id):
+    session = db.get_session()
+    try:
+        u = session.get(db.User, user_id)
+        if u and (u.free_quota or 0) > 0:
+            u.free_quota -= 1
+            session.commit()
+            return True
+    finally:
+        session.close()
+    return False
+
+
+def guest_quota_info(user_id):
+    """给前端显示「还剩几次」。"""
+    session = db.get_session()
+    try:
+        u = session.get(db.User, user_id)
+        if not u:
+            return None
+        if u.is_guest:
+            return {"is_guest": True, "used": u.quota_used or 0,
+                    "total": u.quota_total or GUEST_QUOTA,
+                    "remaining": max((u.quota_total or GUEST_QUOTA) - (u.quota_used or 0), 0)}
+        return {"is_guest": False, "free_quota": u.free_quota or 0,
+                "balance": round(u.balance or 0, 2)}
+    finally:
+        session.close()
 
 
 # ---------- 转换 ----------
@@ -410,17 +1015,110 @@ def parse_video(url):
     if not url:
         raise ServiceError("请先粘贴视频链接")
     try:
-        bvid = vn.resolve_bvid(url)
-        info = vn.get_video_info(bvid)
+        info = vn.resolve_source(url)
     except Exception as e:
         raise ServiceError(f"解析视频失败：{e}")
     return {
-        "bvid": bvid,
+        "platform": info["platform"],
+        "video_id": info["video_id"],
+        # bvid 是旧前端的字段名，留一个版本做兼容（浏览器缓存里的旧 app.js 还在用它）
+        "bvid": info["video_id"],
         "title": info["title"],
         "owner": info["owner"],
         "pages": [{"page": p["page"], "title": p["title"], "duration": p["duration"]}
                   for p in info["pages"]],
     }
+
+
+def convert_history(user_id, bvid):
+    """该用户在这个视频上已经转过的（分P, 标签）组合。
+
+    给前端用来提示「这个分P已经用别的标签转过了，换标签要重新计费」——
+    缓存去重键含标签，换个标签就是一次全新的转换，不是复用。
+    """
+    if not user_id or not bvid:
+        return []
+    session = db.get_session()
+    try:
+        rows = (session.query(db.Task.page_key, db.Task.preset_name)
+                .filter(db.Task.user_id == user_id,
+                        db.Task.bvid == bvid,
+                        db.Task.status == "completed")
+                .order_by(db.Task.id.desc()).all())
+    finally:
+        session.close()
+    seen, out = set(), []
+    for page_key, name in rows:
+        if (page_key, name) in seen:
+            continue
+        seen.add((page_key, name))
+        out.append({"page_key": page_key or "", "preset": name or ""})
+    return out
+
+
+def backfill_task_presets():
+    """给加 preset_name 之前的历史任务补标签名：按 prompt_hash 反查。
+
+    老任务只存了 prompt_hash（md5），看不出人话。内置标签和用户自定义标签的
+    提示词我们都拿得到，逐一对哈希就能还原标签名；对不上的留空，不猜。
+    """
+    name_by_hash = {_prompt_hash(p["prompt"]): p["name"] for p in vn.DEFAULT_PRESETS}
+    session = db.get_session()
+    try:
+        for p in session.query(db.Preset).all():
+            name_by_hash.setdefault(_prompt_hash(p.prompt), p.name)
+        rows = session.query(db.Task).filter(
+            or_(db.Task.preset_name.is_(None), db.Task.preset_name == "")).all()
+        n = 0
+        for t in rows:
+            t.preset_name = name_by_hash.get(t.prompt_hash or "", "")
+            n += 1
+        session.commit()
+        return n
+    finally:
+        session.close()
+
+
+# ---------- 标签「格式样例」预览 ----------
+# 一段固定的样例要点，内容刻意选得中性（有数字、有对立观点、有时间线），
+# 这样金融/学术/观点/学习几类标签都能套出像样的结构。不下载视频、不做 ASR，只调一次模型。
+PREVIEW_SAMPLE_CHUNKS = [
+    "视频讨论的是小区电动车充电桩安装难的问题。背景：全国电动车保有量已突破 3500 万辆，"
+    "但小区固定车位充电桩覆盖率不足 30%。物业的顾虑集中在电路容量、消防责任、改造费用三点，"
+    "其中消防责任被反复提及；业主的核心诉求是「我自己花钱装，为什么不让装」。",
+    "作者给了三组数据：一个 1000 户小区增容改造约需 40~60 万元；"
+    "充电引发的火灾中约 70% 发生在飞线充电场景；已改造小区的充电桩日均使用率约 45%。"
+    "由此得出的判断是：成本不是主要障碍，责任划分才是。",
+    "中间列举了两种相反主张：一种认为应由物业统一建设、费用计入物业费；"
+    "另一种认为应放开个人自装、谁用谁付。作者倾向前者，理由是统一建设能摊薄增容成本。"
+    "最后给出分三步推进的建议，并提示各地政策差异较大，需以当地规定为准。",
+]
+
+_PREVIEW_CACHE = {}  # prompt_hash -> 生成的样例（同一个标签只花一次模型调用）
+_PREVIEW_LOCK = threading.Lock()
+
+
+def preview_preset(user_id, preset_name, refresh=False):
+    """用当前标签的提示词，拿固定样例要点生成一份「输出格式样例」。
+
+    按提示词哈希缓存：同一标签第一次点要等一次模型调用，之后秒回。
+    """
+    prompt = _lookup_prompt(user_id, preset_name)
+    key = _prompt_hash(prompt)
+    if not refresh:
+        with _PREVIEW_LOCK:
+            if key in _PREVIEW_CACHE:
+                return _PREVIEW_CACHE[key]
+    try:
+        md = vn.merge_note("示例视频：小区充电桩为什么装不上", "示例UP主", 900,
+                           PREVIEW_SAMPLE_CHUNKS, system_prompt=prompt, max_tokens=4000)
+    except Exception as e:
+        raise ServiceError(f"生成格式样例失败：{e}", status_code=502)
+    if not (md or "").strip():
+        raise ServiceError("生成格式样例失败：模型返回为空", status_code=502)
+    with _PREVIEW_LOCK:
+        _PREVIEW_CACHE[key] = md
+    return md
 
 
 def build_estimate(pages, selected_pages, user_id):
@@ -441,7 +1139,8 @@ def start_conversion(url, page_numbers, preset_name, user_id):
         raise ServiceError(f"当前已有 {MAX_CONCURRENT} 个任务在转换，请稍后再提交", status_code=429)
 
     info = parse_video(url)
-    bvid = info["bvid"]
+    platform = info["platform"]
+    bvid = info["video_id"]  # 平台内的视频 ID：B站是 BV 号，抖音是 aweme_id
     pages = info["pages"]
     sel = {int(x) for x in page_numbers} if page_numbers else set()
     if not sel:
@@ -454,41 +1153,82 @@ def start_conversion(url, page_numbers, preset_name, user_id):
     page_key = ",".join(str(x) for x in sorted(sel))
     prompt_hash = _prompt_hash(merge_prompt)
 
-    # 去重 1：进行中
-    if _has_running_same(user_id, bvid, page_key, prompt_hash):
-        raise ServiceError("该视频（相同分P与标签）正在转换中，请勿重复提交")
-
-    # 去重 2：已完成 → 复用（不新建记录）
-    cached = _find_completed_note(user_id, bvid, page_key, prompt_hash)
-    if cached:
-        return None, True
-
     total_dur = sum(pg["duration"] for pg in pages if pg["page"] in sel)
-    amount = calc_amount(total_dur)
-    balance = _get_balance(user_id)
-    if balance < amount:
-        raise ServiceError(f"余额不足：本次需 ¥{amount:.2f}，当前余额 ¥{balance:.2f}")
 
-    page_numbers = sorted(sel)
-    task_id = _create_task(user_id, info["title"], "任务已提交",
-                           bvid=bvid, page_key=page_key, prompt_hash=prompt_hash)
+    # 「查重 → 建任务」必须在同一把锁里做完。原来这两步各开一个连接，中间没有互斥：
+    # 用户连点两下（或客户端重试）时两个请求会双双查到「没有进行中的任务」，
+    # 于是各建一个任务、各扣一次费——那才是真正的重复扣费。
+    # 用事务级 advisory lock，锁随事务结束自动释放，不会漏。
+    session = db.get_session()
+    try:
+        if _IS_POSTGRES:
+            session.execute(text("SELECT pg_advisory_xact_lock(:k)"),
+                            {"k": _dedup_lock_key(user_id, platform, bvid, page_key, prompt_hash)})
+
+        # 去重 1：进行中
+        if _has_running_same(user_id, platform, bvid, page_key, prompt_hash, session=session):
+            raise ServiceError("该视频（相同分P与标签）正在转换中，请勿重复提交")
+
+        # 去重 2：已完成 → 复用（不新建记录、不重复计费）
+        if _find_completed_note(user_id, platform, bvid, page_key, prompt_hash, session=session):
+            return None, True
+
+        # 计费模式：游客按次数、登录用户先扣免费次数、再走余额
+        user = session.get(db.User, user_id)
+        if not user:
+            raise ServiceError("用户不存在，请重新登录", status_code=401)
+        is_guest_user = bool(user.is_guest)
+        use_free = (not is_guest_user) and (user.free_quota or 0) > 0
+
+        if is_guest_user:
+            if total_dur > GUEST_MAX_DURATION:
+                raise ServiceError("体验模式单次限 2 小时，登录后可转换更长视频", status_code=403)
+            if not _guest_can_convert(user_id, session):
+                raise ServiceError("试用次数已用完，请登录并充值", status_code=403)
+
+        amount = 0 if (is_guest_user or use_free) else calc_amount(total_dur)
+        if not is_guest_user and not use_free:
+            balance = _get_balance(user_id, session=session)
+            if balance < amount:
+                raise ServiceError(f"余额不足：本次需 ¥{amount:.2f}，当前余额 ¥{balance:.2f}")
+        charge_mode = "guest" if is_guest_user else ("free" if use_free else "balance")
+
+        page_numbers = sorted(sel)
+        task_id = _create_task(user_id, info["title"], "任务已提交",
+                               bvid=bvid, page_key=page_key, prompt_hash=prompt_hash,
+                               preset_name=preset_name or "", platform=platform, session=session)
+        try:
+            session.commit()
+        except IntegrityError:
+            # 撞上了 uniq_task_running——说明有另一个请求抢先建了同样的任务。
+            # 给用户一个能看懂的提示，别抛 500。
+            session.rollback()
+            raise ServiceError("该视频（相同分P与标签）正在转换中，请勿重复提交")
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
     stop_event = _register_stop_event(task_id)
     threading.Thread(
         target=_run_task,
-        args=(task_id, user_id, url, stop_event, page_numbers, merge_prompt, amount),
+        args=(task_id, user_id, url, stop_event, page_numbers, merge_prompt, amount, charge_mode),
         daemon=True,
     ).start()
     return task_id, False
 
 
-def _run_task(task_id, user_id, url, stop_event, page_numbers, merge_prompt, amount):
+def _run_task(task_id, user_id, url, stop_event, page_numbers, merge_prompt, amount,
+              charge_mode="balance"):
     user_dir = os.path.join(OUTDIR, str(user_id))
     stage = "unknown"
     confirm_event = _register_confirm_event(task_id)
+    cookie_file = get_effective_bili_cookie(user_id)  # 用户自己的 cookie > 共享 cookie
     try:
         for ev in vn.run(url, user_dir, should_stop=stop_event.is_set,
                          page_numbers=page_numbers, merge_prompt=merge_prompt,
-                         confirm_event=confirm_event):
+                         confirm_event=confirm_event, cookie_file=cookie_file):
             stage = ev.get("stage", stage)
             if ev.get("title"):
                 _update_task(task_id, title=ev["title"])
@@ -504,7 +1244,13 @@ def _run_task(task_id, user_id, url, stop_event, page_numbers, merge_prompt, amo
                              input_tokens=usage.get("input_tokens", 0),
                              output_tokens=usage.get("output_tokens", 0),
                              asr_seconds=usage.get("asr_seconds", 0.0))
-                _charge(user_id, task_id, amount)
+                # 成功才扣：游客扣次数、登录用户体验次数、其余走余额
+                if charge_mode == "guest":
+                    _consume_guest_quota(user_id)
+                elif charge_mode == "free":
+                    _consume_free_quota(user_id)
+                else:
+                    _charge(user_id, task_id, amount)
                 return
             _update_task(task_id, status="running", message=ev["message"])
     except vn.CancelledError:
@@ -566,6 +1312,24 @@ def _get_task_for_user(user_id, task_id):
         return task
     finally:
         session.close()
+
+
+def task_asset_path(user_id, task_id, rel_path):
+    """笔记里引用的图片（图表/<笔记名>/xxx.jpg）。
+
+    只允许访问**该任务笔记所在目录**内的文件：rel_path 来自笔记内容，
+    必须做 realpath 归一化后再比前缀，否则 `../../` 能读到别的用户的数据。
+    """
+    task = _get_task_for_user(user_id, task_id)
+    if not task or not task.result_file:
+        raise ServiceError("任务不存在", status_code=404)
+    base = os.path.realpath(os.path.dirname(task.result_file))
+    full = os.path.realpath(os.path.join(base, rel_path))
+    if not full.startswith(base + os.sep):
+        raise ServiceError("非法路径", status_code=400)
+    if not os.path.isfile(full):
+        raise ServiceError("文件不存在", status_code=404)
+    return full
 
 
 def task_preview(user_id, task_id):
@@ -815,9 +1579,34 @@ def _write_user_presets(user_id, presets):
         session.close()
 
 
+def _can_restore(name, prompt):
+    """这个标签有没有内置默认版、且当前内容和默认版不一样（不一样才需要「恢复默认」）。"""
+    default = next((p for p in vn.DEFAULT_PRESETS if p["name"] == name), None)
+    return bool(default) and default["prompt"].strip() != (prompt or "").strip()
+
+
 def list_presets(user_id):
+    """用户的标签列表。没存过就用内置版——所以没动过标签的用户永远自动跟着内置版走。"""
     presets = _user_presets(user_id)
-    return presets if presets is not None else list(vn.DEFAULT_PRESETS)
+    presets = presets if presets is not None else list(vn.DEFAULT_PRESETS)
+    return [dict(p, can_restore=_can_restore(p["name"], p.get("prompt", ""))) for p in presets]
+
+
+def restore_preset(user_id, name):
+    """把某个标签的内容恢复成内置默认版（标签名和位置都不动）。"""
+    name = (name or "").strip()
+    default = next((p for p in vn.DEFAULT_PRESETS if p["name"] == name), None)
+    if not default:
+        raise ServiceError(f"没有叫「{name}」的内置标签，无法恢复")
+    presets = [dict(p) for p in list_presets(user_id)]
+    if not any(p["name"] == name for p in presets):
+        raise ServiceError("标签不存在", status_code=404)
+    for p in presets:
+        if p["name"] == name:
+            p["prompt"] = default["prompt"]
+            break
+    _write_user_presets(user_id, presets)
+    return list_presets(user_id)
 
 
 def _lookup_prompt(user_id, name):
@@ -848,7 +1637,7 @@ def save_preset(user_id, selected, name, prompt):
             raise ServiceError(f"标签「{name}」已存在")
         presets.append({"name": name, "prompt": prompt})
     _write_user_presets(user_id, presets)
-    return presets
+    return list_presets(user_id)  # 重读一遍，让 can_restore 标记跟着变
 
 
 def delete_preset(user_id, name):
@@ -859,4 +1648,4 @@ def delete_preset(user_id, name):
     if not presets:
         raise ServiceError("至少保留一个标签")
     _write_user_presets(user_id, presets)
-    return presets
+    return list_presets(user_id)

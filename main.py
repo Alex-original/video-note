@@ -7,7 +7,7 @@ import os
 import secrets
 import time
 
-from fastapi import Depends, FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -40,6 +40,9 @@ def _init_db_with_retry(retries=15, delay=2):
 
 _init_db_with_retry()
 service._seed_recharge_whitelist()
+service.backfill_task_presets()  # 历史任务补标签名（按 prompt_hash 反查，幂等）
+service.start_bili_status_worker()
+service.start_sms_delivery_worker()
 
 
 # ---------- 异常处理 ----------
@@ -63,15 +66,33 @@ async def add_cache_headers(request, call_next):
 
 
 # ---------- 鉴权依赖 ----------
-def get_current_user(authorization: str = Header(default="")):
-    token = ""
-    if authorization.startswith("Bearer "):
-        token = authorization[7:].strip()
+def get_current_user(request: Request,
+                     authorization: str = Header(default=""),
+                     x_guest_key: str = Header(default="")):
+    """登录用户走 token；没有 token 但有 X-Guest-Key 时按「体验账户」放行。
+
+    游客身份也是 users 表里的一行（is_guest=True），所以任务、笔记、配额
+    都能复用现有逻辑，登录后再把任务迁到正式账号。
+    """
+    token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
     user_id = service.get_user_id_by_token(token)
-    if not user_id:
-        from fastapi import HTTPException
-        raise HTTPException(status_code=401, detail="未登录或会话已过期")
-    return user_id
+    if user_id:
+        return user_id
+    if x_guest_key:
+        # 反代后面取真实 IP（nginx 会带 X-Forwarded-For）
+        ip = (request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+              or (request.client.host if request.client else ""))
+        return service.get_or_create_guest(x_guest_key, ip)
+    raise HTTPException(status_code=401, detail="未登录或会话已过期")
+
+
+@app.get("/api/me")
+def me(user_id: int = Depends(get_current_user)):
+    """前端用它显示「游客还剩几次 / 登录后免费次数 + 余额」。"""
+    info = service.guest_quota_info(user_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return info
 
 
 # ---------- 请求模型 ----------
@@ -82,6 +103,7 @@ class SendCodeReq(BaseModel):
 class LoginReq(BaseModel):
     phone: str
     code: str = ""
+    guest_key: str = ""   # 登录时带上，用于合并游客期间的任务
 
 
 class ParseReq(BaseModel):
@@ -112,6 +134,10 @@ class DeletePresetReq(BaseModel):
     name: str
 
 
+class RestorePresetReq(BaseModel):
+    name: str
+
+
 class EventReq(BaseModel):
     type: str
 
@@ -134,6 +160,10 @@ class AdminBiliCookieReq(BaseModel):
     cookie: str
 
 
+class AdminDouyinCookieReq(BaseModel):
+    cookie: str
+
+
 class AdminRechargeWhitelistReq(BaseModel):
     phone: str
 
@@ -153,7 +183,7 @@ def send_code(req: SendCodeReq):
 
 @app.post("/api/auth/login")
 def login(req: LoginReq):
-    return service.login(req.phone, req.code)
+    return service.login(req.phone, req.code, req.guest_key)
 
 
 @app.post("/api/auth/logout")
@@ -169,6 +199,13 @@ def list_presets(user_id: int = Depends(get_current_user)):
     return service.list_presets(user_id)
 
 
+@app.get("/api/presets/preview")
+def preview_preset(name: str = "", refresh: bool = False,
+                   user_id: int = Depends(get_current_user)):
+    """预览某个标签最终会输出成什么样（固定样例要点 + 该标签提示词，按提示词缓存）。"""
+    return {"markdown": service.preview_preset(user_id, name, refresh=refresh)}
+
+
 @app.post("/api/presets/save")
 def save_preset(req: SavePresetReq, user_id: int = Depends(get_current_user)):
     return service.save_preset(user_id, req.selected, req.name, req.prompt)
@@ -179,10 +216,19 @@ def delete_preset(req: DeletePresetReq, user_id: int = Depends(get_current_user)
     return service.delete_preset(user_id, req.name)
 
 
+@app.post("/api/presets/restore")
+def restore_preset(req: RestorePresetReq, user_id: int = Depends(get_current_user)):
+    """把某个标签恢复成内置默认版（改了提示词、或内置版更新过之后用）。"""
+    return service.restore_preset(user_id, req.name)
+
+
 # ---------- 转换 ----------
 @app.post("/api/convert/parse")
 def parse(req: ParseReq, user_id: int = Depends(get_current_user)):
-    return service.parse_video(req.url)
+    info = service.parse_video(req.url)
+    # 带上该用户在这个视频上转过哪些（分P + 标签），前端据此提示「换标签会重新计费」
+    info["history"] = service.convert_history(user_id, info["video_id"])
+    return info
 
 
 @app.post("/api/convert/start")
@@ -210,6 +256,12 @@ def tasks(user_id: int = Depends(get_current_user)):
 @app.get("/api/task/{task_id}/preview")
 def preview(task_id: int, user_id: int = Depends(get_current_user)):
     return {"content": service.task_preview(user_id, task_id)}
+
+
+@app.get("/api/task/{task_id}/asset/{rel_path:path}")
+def task_asset(task_id: int, rel_path: str, user_id: int = Depends(get_current_user)):
+    """笔记里引用的图片（预览/下载时由前端取回）。"""
+    return FileResponse(service.task_asset_path(user_id, task_id, rel_path))
 
 
 @app.get("/api/task/{task_id}/download")
@@ -353,6 +405,13 @@ def admin_table(table: str, page: int = 1, page_size: int = 20, _: bool = Depend
     return data
 
 
+@app.get("/api/admin/task/{task_id}/download")
+def admin_task_download(task_id: int, _: bool = Depends(check_admin)):
+    """管理员下载某个任务的笔记文档（逐个检查用）。"""
+    path, filename = service.admin_task_file(task_id)
+    return FileResponse(path, filename=filename)
+
+
 @app.post("/api/admin/adjust-balance")
 def admin_adjust_balance(req: AdminAdjustBalanceReq, _: bool = Depends(check_admin)):
     return service.admin_adjust_balance(req.phone, req.delta)
@@ -366,6 +425,79 @@ def admin_update_row(table: str, row_id: int, req: AdminUpdateRowReq, _: bool = 
 @app.post("/api/admin/bili-cookie")
 def admin_bili_cookie(req: AdminBiliCookieReq, _: bool = Depends(check_admin)):
     return service.update_bili_cookie(req.cookie)
+
+
+# ---------- 抖音 cookie（全局共享）----------
+@app.get("/api/admin/douyin-cookie-status")
+def admin_douyin_cookie_status(_: bool = Depends(check_admin)):
+    return service.douyin_cookie_status()
+
+
+@app.post("/api/admin/douyin-cookie")
+def admin_douyin_cookie(req: AdminDouyinCookieReq, _: bool = Depends(check_admin)):
+    return service.update_douyin_cookie(req.cookie)
+
+
+@app.post("/api/admin/douyin-cookie/refresh")
+def admin_douyin_cookie_refresh(_: bool = Depends(check_admin)):
+    return service.refresh_douyin_cookie()
+
+
+# ---------- B站 扫码登录（统一接口：管理员密码→共享 cookie，用户 token→用户 cookie）----------
+def get_bili_cookie_target(authorization: str = Header(default=""),
+                           x_admin_password: str = Header(default=""),
+                           x_guest_key: str = Header(default="")):
+    """鉴权并返回 cookie 目标：('shared', None) / ('user', user_id) / ('guest', None)。
+
+    'guest' 是体验账户：**只读共享状态**，不能扫码登录或清除共享 cookie。
+    """
+    if x_admin_password and secrets.compare_digest(x_admin_password, ADMIN_PASSWORD):
+        return "shared", None
+    token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+    user_id = service.get_user_id_by_token(token)
+    if user_id:
+        return "user", user_id
+    if x_guest_key:
+        return "guest", None
+    raise HTTPException(status_code=401, detail="未登录或会话已过期")
+
+
+@app.post("/api/bili/qrcode/generate")
+def bili_qrcode_generate(target: tuple = Depends(get_bili_cookie_target)):
+    if target[0] == "guest":
+        raise HTTPException(status_code=403, detail="体验账户无法登录 B站，请先登录")
+    qrcode_key, url = service.bili_qr_generate()
+    return {"qrcode_key": qrcode_key, "url": url, "qr_data_url": payment.qr_to_data_url(url)}
+
+
+@app.get("/api/bili/qrcode/poll")
+def bili_qrcode_poll(qrcode_key: str, target: tuple = Depends(get_bili_cookie_target)):
+    kind, user_id = target
+    if kind == "guest":
+        raise HTTPException(status_code=403, detail="体验账户无法登录 B站，请先登录")
+    if kind == "shared":
+        status, message = service.admin_bili_qr_poll(qrcode_key)
+    else:
+        status, message = service.user_bili_qr_poll(user_id, qrcode_key)
+    return {"status": status, "message": message}
+
+
+@app.get("/api/bili/cookie-status")
+def bili_cookie_status(target: tuple = Depends(get_bili_cookie_target)):
+    kind, user_id = target
+    if kind in ("shared", "guest"):   # 游客和登录用户一样看共享 cookie 的状态
+        return service.check_bili_login_status()
+    return service.check_user_bili_status(user_id)
+
+
+@app.post("/api/bili/cookie/clear")
+def bili_cookie_clear(target: tuple = Depends(get_bili_cookie_target)):
+    kind, user_id = target
+    if kind == "guest":
+        raise HTTPException(status_code=403, detail="体验账户无法操作 B站账号")
+    if kind == "shared":
+        raise HTTPException(status_code=400, detail="共享 cookie 不支持清除")
+    return service.clear_user_bili_cookie(user_id)
 
 
 @app.get("/api/admin/recharge-whitelist")

@@ -7,6 +7,7 @@ from sqlalchemy import func
 
 import db
 import metrics
+import sms
 
 BJT = timezone(timedelta(hours=8))
 
@@ -47,6 +48,36 @@ def _fmt_ts(ts):
     if not ts:
         return ""
     return datetime.fromtimestamp(ts, tz=BJT).strftime("%m-%d %H:%M")
+
+
+def _source_url(platform, video_id):
+    """按平台拼原站链接。
+
+    tasks.bvid 存的是「平台内的视频 ID」：B站是 BV 号，抖音是 aweme_id。
+    两个平台域名不同，不能都往 bilibili.com 上拼（抖音 ID 拼出来是死链）。
+    """
+    if not video_id:
+        return ""
+    if (platform or "") == "douyin":
+        return f"https://www.douyin.com/video/{video_id}"
+    return f"https://www.bilibili.com/video/{video_id}"
+
+
+def _sms_delivery_label(s):
+    """验证码送达情况：耗时 / 未回执 / 发送失败。
+
+    「发出 → 手机收到」是运营商通道决定的，慢的时候就是慢；这一列是用来
+    把「短信到底多久到」量出来的，不是用来优化的。
+    """
+    if not s.created_at:
+        return "—（旧数据）"  # 加追踪字段之前的老记录，没得查
+    if s.send_ok is False:
+        return f"未送达（{s.err_code}）" if s.err_code else "未送达"
+    if s.delivered_at:
+        return f"{int(s.delivered_at - sms.sent_at(s))}s 送达"
+    if s.delivery_checked:
+        return "无回执"
+    return "查询中"
 
 
 def _trend_7d(session):
@@ -223,10 +254,15 @@ def get_table(name, page=1, page_size=20):
                 fr = t.fail_reason or ""
                 result.append({
                     "id": t.id, "phone": phone, "title": t.title, "status": t.status,
+                    "preset": t.preset_name or "",
                     "fail_reason": FAIL_LABELS.get(fr, "其他") if fr else "",
                     "message": t.message or "",
                     "cost": round(t.cost, 4), "bvid": t.bvid or "",
-                    "url": f"https://www.bilibili.com/video/{t.bvid}" if t.bvid else "",
+                    "platform": t.platform or "bilibili",
+                    # 原站链接：bvid 列存的是「平台内的视频 ID」，两个平台域名不同，不能都拼 bilibili
+                    "url": _source_url(t.platform, t.bvid),
+                    # 有产物的任务给个下载入口（前端见到这个键就渲染按钮）
+                    "download": t.id if (t.status == "completed" and t.result_file) else "",
                     "created_at": _fmt_ts(t.created_at),
                 })
             return _paginate(result, total, page, page_size)
@@ -272,7 +308,9 @@ def get_table(name, page=1, page_size=20):
                     .offset(offset).limit(page_size).all())
             return _paginate(
                 [{"id": s.id, "phone": s.phone, "code": s.code, "used": s.used,
-                  "expires_at": _fmt_ts(s.expires_at)} for s in rows],
+                  "sent_at": _fmt_ts(sms.sent_at(s)),
+                  "delivery": _sms_delivery_label(s),
+                  "carrier": s.err_code or ""} for s in rows],
                 total, page, page_size)
 
         if name == "feedback":

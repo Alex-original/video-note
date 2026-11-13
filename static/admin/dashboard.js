@@ -66,6 +66,9 @@ function showDash() {
   if (isAdmin) {
     loadWhitelist();
     loadBlacklist();
+    loadBiliLoginStatus();
+    setInterval(loadBiliLoginStatus, 300000);
+    loadDouyinCookieStatus();
   }
   applyRole();
   refresh();
@@ -263,15 +266,148 @@ function renderTable(data) {
   const body = rows.map(r => '<tr>' + keys.map(k => {
     const v = r[k];
     if (k === 'url' && v) return `<td><a href="${escapeHtml(v)}" target="_blank">查看</a></td>`;
+    if (k === 'download' && v) return `<td class="dl-cell">` +
+      `<button class="table-dl-btn" data-task="${v}" data-fmt="html">HTML</button>` +
+      `<button class="table-dl-btn" data-task="${v}" data-fmt="md">MD</button></td>`;
     return `<td>${escapeHtml(v)}</td>`;
   }).join('') + (editable.length ? `<td><button class="table-edit-btn" data-id="${r.id}">编辑</button></td>` : '') + '</tr>').join('');
   const pager = renderPager(data);
   $('table-container').innerHTML = `<table class="data"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>${pager}`;
   document.querySelectorAll('.table-edit-btn').forEach(btn => btn.addEventListener('click', () => openEditModal(Number(btn.dataset.id))));
+  document.querySelectorAll('.table-dl-btn').forEach(btn => btn.addEventListener('click',
+    () => downloadTaskNote(Number(btn.dataset.task), btn, btn.dataset.fmt)));
   document.querySelectorAll('.pager-btn').forEach(btn => btn.addEventListener('click', () => {
     currentPage = Number(btn.dataset.page);
     loadTable();
   }));
+}
+
+/* ---------- 笔记下载 ---------- */
+
+/* marked / mermaid 只在第一次点 HTML 下载时才拉，别让看板首页背着 2.6MB */
+let _noteLibs = null;
+function loadNoteLibs() {
+  if (_noteLibs) return _noteLibs;
+  const load = src => new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = res;
+    s.onerror = () => rej(new Error('加载 ' + src + ' 失败'));
+    document.head.appendChild(s);
+  });
+  _noteLibs = Promise.all([load('/marked.min.js'), load('/mermaid.min.js')]).then(() => {
+    if (typeof mermaid !== 'undefined') mermaid.initialize({ startOnLoad: false, theme: 'neutral' });
+  });
+  return _noteLibs;
+}
+
+/* marked 默认放行原始 HTML。笔记正文来自「视频标题 + 模型输出」，标题是不可信输入，
+   原始 HTML 一旦混进来，下载成 .html 双击打开就会执行。这里清掉危险标签和事件属性。 */
+function sanitizeNoteHtml(root) {
+  root.querySelectorAll('script, iframe, object, embed, form, link, meta, base').forEach(el => el.remove());
+  root.querySelectorAll('*').forEach(el => {
+    for (const attr of [...el.attributes]) {
+      const n = attr.name.toLowerCase();
+      if (n.startsWith('on')) el.removeAttribute(attr.name);
+      else if ((n === 'href' || n === 'src' || n === 'xlink:href') && /^\s*(javascript|data:text\/html)/i.test(attr.value)) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  });
+  return root;
+}
+
+/* 把 markdown 渲染成 HTML，并把 ```mermaid 代码块换成图——和线上笔记页同一套逻辑 */
+async function renderNoteHtml(content) {
+  const tmp = document.createElement('div');
+  tmp.innerHTML = marked.parse(content || '');
+  sanitizeNoteHtml(tmp);
+  for (const code of tmp.querySelectorAll('pre code.language-mermaid')) {
+    try {
+      const { svg } = await mermaid.render('adm-' + Math.random().toString(36).slice(2, 10), code.textContent.trim());
+      const wrap = document.createElement('div');
+      wrap.className = 'mermaid-diagram';
+      wrap.innerHTML = svg;
+      code.parentElement.replaceWith(wrap);
+    } catch (e) { /* 渲染失败就保留原始代码块 */ }
+  }
+  return tmp.innerHTML;
+}
+
+/* 独立 HTML：样式内联、带 charset，双击就能看，不会再出现「用编辑器打开是乱码」 */
+function noteHtmlDocument(title, body) {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>${escapeHtml(title)}</title>
+<style>
+body { max-width: 800px; margin: 0 auto; padding: 32px 20px; font-family: -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif; line-height: 1.8; color: #1A1A2E; }
+h1 { font-size: 26px; border-bottom: 2px solid #eee; padding-bottom: 10px; }
+h2 { font-size: 20px; margin-top: 28px; }
+h3 { font-size: 17px; margin-top: 20px; }
+strong { font-weight: 700; }
+ul, ol { padding-left: 24px; }
+li { margin: 4px 0; }
+code { background: #f5f5f5; padding: 2px 6px; border-radius: 4px; font-size: 0.9em; }
+pre { background: #f8f8f8; padding: 14px; border-radius: 8px; overflow-x: auto; }
+.mermaid-diagram { text-align: center; margin: 20px 0; }
+.mermaid-diagram svg { max-width: 100%; height: auto; }
+blockquote { border-left: 3px solid #ccc; margin: 12px 0; padding: 6px 14px; color: #555; background: #fafafa; }
+hr { border: none; border-top: 1px solid #eee; margin: 20px 0; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
+th { background: #f5f5f5; }
+</style>
+</head>
+<body>${body}</body>
+</html>`;
+}
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/* 接口要管理员头，所以不能用 <a href>，得 fetch 出来再自己存 */
+async function downloadTaskNote(taskId, btn, fmt) {
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '…';
+  try {
+    if (fmt === 'html') await loadNoteLibs();
+    const resp = await fetch(`/api/admin/task/${taskId}/download`, { headers: { 'X-Admin-Password': password } });
+    if (resp.status === 401) { alert('下载需要管理员密码（访客只读）'); return; }
+    if (!resp.ok) {
+      const d = await resp.json().catch(() => ({}));
+      alert(d.detail || '下载失败');
+      return;
+    }
+    // 服务端给的文件名是「标题_P分P_标签.md」，HTML 版直接换个后缀
+    let name = `note_${taskId}.md`;
+    const cd = resp.headers.get('Content-Disposition') || '';
+    const m = /filename\*=UTF-8''([^;]+)/i.exec(cd) || /filename="?([^";]+)"?/i.exec(cd);
+    if (m) { try { name = decodeURIComponent(m[1]); } catch (e) { name = m[1]; } }
+
+    if (fmt === 'md') {
+      saveBlob(await resp.blob(), name);
+      return;
+    }
+    const title = name.replace(/\.md$/i, '');
+    const body = await renderNoteHtml(await resp.text());
+    saveBlob(new Blob([noteHtmlDocument(title, body)], { type: 'text/html;charset=utf-8' }), title + '.html');
+  } catch (e) {
+    alert('下载失败：' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
 }
 
 function renderPager(data) {
@@ -350,9 +486,169 @@ async function updateBiliCookie() {
     if (!resp.ok) { msg.textContent = data.detail || '更新失败'; return; }
     msg.textContent = '✅ ' + data.message;
     $('bili-cookie').value = '';
+    loadBiliLoginStatus();
   } catch (e) {
     msg.textContent = '请求失败，请稍后重试';
   }
+}
+
+/* ---------- 抖音 Cookie ---------- */
+async function loadDouyinCookieStatus() {
+  const dot = $('douyin-cookie-dot'), text = $('douyin-cookie-text');
+  if (!dot || !text) return;
+  try {
+    const resp = await fetch('/api/admin/douyin-cookie-status', { headers: { 'X-Admin-Password': password } });
+    if (resp.status === 401) { logout(); return; }
+    const d = await resp.json();
+    const when = d.updated_at ? new Date(d.updated_at * 1000).toLocaleString('zh-CN') : '';
+    if (d.state === 'ok') {
+      dot.style.background = 'var(--green)';
+      text.textContent = `抖音可用：${d.count} 个 cookie${when ? '（更新于 ' + when + '）' : ''}`;
+    } else if (d.state === 'invalid') {
+      dot.style.background = 'var(--red)';
+      text.textContent = '抖音 cookie 不完整（缺少 s_v_web_id / ttwid），建议重新获取';
+    } else {
+      dot.style.background = 'var(--red)';
+      text.textContent = '抖音 cookie 未配置，抖音链接暂时无法解析';
+    }
+    if (!d.browser_available) text.textContent += ' ｜ 自动刷新不可用，请手动粘贴';
+  } catch (e) {
+    text.textContent = '状态检查失败';
+  }
+}
+
+async function updateDouyinCookie() {
+  const cookie = $('douyin-cookie').value.trim();
+  const msg = $('douyin-cookie-msg');
+  if (!cookie) { msg.textContent = '请粘贴 cookie 内容'; return; }
+  try {
+    const resp = await fetch('/api/admin/douyin-cookie', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Password': password },
+      body: JSON.stringify({ cookie }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) { msg.textContent = data.detail || '更新失败'; return; }
+    msg.textContent = '✅ ' + data.message;
+    $('douyin-cookie').value = '';
+    loadDouyinCookieStatus();
+  } catch (e) {
+    msg.textContent = '请求失败，请稍后重试';
+  }
+}
+
+async function refreshDouyinCookie() {
+  const msg = $('douyin-cookie-msg');
+  msg.textContent = '正在启动无头浏览器获取 cookie，请稍候（约 10~25 秒）...';
+  try {
+    const resp = await fetch('/api/admin/douyin-cookie/refresh', {
+      method: 'POST', headers: { 'X-Admin-Password': password },
+    });
+    const data = await resp.json();
+    if (!resp.ok) { msg.textContent = '❌ ' + (data.detail || '刷新失败'); return; }
+    msg.textContent = '✅ ' + data.message;
+    loadDouyinCookieStatus();
+  } catch (e) {
+    msg.textContent = '请求失败，请稍后重试';
+  }
+}
+
+/* ---------- B站 扫码登录 + 登录态 ---------- */
+let biliQrTimer = null;
+let biliQrKey = '';
+let biliQrUrl = '';
+
+function isMobile() {
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.innerWidth < 600;
+}
+
+async function loadBiliLoginStatus() {
+  const dot = $('bili-cookie-dot'), text = $('bili-cookie-text');
+  if (!dot || !text) return;
+  try {
+    const resp = await fetch('/api/bili/cookie-status', { headers: { 'X-Admin-Password': password } });
+    if (resp.status === 401) { logout(); return; }
+    const data = await resp.json();
+    if (data.logged_in) {
+      dot.style.background = 'var(--green)';
+      text.textContent = 'B站可用：' + (data.uname || '已登录');
+    } else {
+      dot.style.background = 'var(--red)';
+      text.textContent = 'B站 Cookie 已失效，请扫码登录';
+    }
+  } catch (e) { /* 静默 */ }
+}
+
+async function startBiliQrLogin() {
+  if (biliQrTimer) return;
+  const box = $('bili-qr-box'), img = $('bili-qr-img'), msg = $('bili-qr-msg');
+  box.style.display = 'block';
+  msg.textContent = '生成二维码中...';
+  $('bili-mobile-actions').style.display = isMobile() ? 'flex' : 'none';
+  try {
+    const resp = await fetch('/api/bili/qrcode/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Password': password },
+      body: JSON.stringify({}),
+    });
+    const data = await resp.json();
+    if (!resp.ok) { msg.textContent = data.detail || '生成失败'; box.style.display = 'none'; return; }
+    biliQrKey = data.qrcode_key;
+    biliQrUrl = data.url || '';
+    img.src = data.qr_data_url;
+    msg.textContent = isMobile() ? '点下方按钮一键登录，或用其他设备扫码' : '请用手机 B站 App 扫码';
+    img.onclick = () => { if (biliQrUrl) openBiliApp(); };
+    biliQrTimer = setInterval(pollBiliQr, 2000);
+  } catch (e) {
+    msg.textContent = '生成二维码失败，请重试';
+    box.style.display = 'none';
+  }
+}
+
+async function pollBiliQr() {
+  const msg = $('bili-qr-msg');
+  try {
+    const resp = await fetch('/api/bili/qrcode/poll?qrcode_key=' + encodeURIComponent(biliQrKey), {
+      headers: { 'X-Admin-Password': password },
+    });
+    if (resp.status === 401) { stopBiliQr(); logout(); return; }
+    const data = await resp.json();
+    if (data.status === 'pending') { msg.textContent = '请用手机 B站 App 扫码'; }
+    else if (data.status === 'scanned') { msg.textContent = '已扫码，请在手机上确认'; }
+    else if (data.status === 'expired') { msg.textContent = '二维码已过期，请重新生成'; stopBiliQr(); }
+    else if (data.status === 'confirmed') {
+      msg.textContent = '✅ ' + data.message;
+      stopBiliQr();
+      $('bili-qr-box').style.display = 'none';
+      loadBiliLoginStatus();
+    } else { msg.textContent = data.message || '扫码失败'; stopBiliQr(); }
+  } catch (e) { msg.textContent = '轮询失败，请重试'; stopBiliQr(); }
+}
+
+function openBiliApp() {
+  if (!biliQrUrl) return;
+  const w = window.open(biliQrUrl, '_blank');
+  if (!w) { window.location.href = biliQrUrl; }
+}
+
+function saveQr() {
+  const img = $('bili-qr-img');
+  if (!img.src || !img.src.startsWith('data:image')) { $('bili-qr-msg').textContent = '二维码尚未生成'; return; }
+  const a = document.createElement('a');
+  a.href = img.src;
+  a.download = 'bili-login-qr.png';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+function stopBiliQr() {
+  if (biliQrTimer) { clearInterval(biliQrTimer); biliQrTimer = null; }
+}
+
+function cancelBiliQr() {
+  stopBiliQr();
+  $('bili-qr-box').style.display = 'none';
 }
 
 /* ---------- 充值白名单管理 ---------- */
@@ -499,6 +795,14 @@ document.addEventListener('DOMContentLoaded', () => {
   $('logout-btn').addEventListener('click', logout);
   $('admin-adjust-btn').addEventListener('click', adminAdjustBalance);
   $('bili-cookie-btn').addEventListener('click', updateBiliCookie);
+  $('bili-qr-btn').addEventListener('click', startBiliQrLogin);
+  $('bili-qr-cancel').addEventListener('click', cancelBiliQr);
+  $('bili-status-refresh').addEventListener('click', loadBiliLoginStatus);
+  $('douyin-cookie-btn').addEventListener('click', updateDouyinCookie);
+  $('douyin-status-refresh').addEventListener('click', loadDouyinCookieStatus);
+  $('douyin-refresh-btn').addEventListener('click', refreshDouyinCookie);
+  $('bili-open-app-btn').addEventListener('click', openBiliApp);
+  $('bili-save-qr-btn').addEventListener('click', saveQr);
   $('whitelist-add-btn').addEventListener('click', addWhitelist);
   $('blacklist-add-btn').addEventListener('click', addBlacklist);
   $('refund-btn').addEventListener('click', doRefund);

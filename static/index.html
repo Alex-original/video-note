@@ -8,19 +8,19 @@
 </head>
 <body>
 
-<!-- ============ 登录视图 ============ -->
-<div id="login-view" class="login-view">
-  <div class="login-card">
+<!-- ============ 登录弹窗（体验账户用完次数后引导登录）============ -->
+<div id="login-view" class="modal-overlay">
+  <div class="login-card modal-card" style="max-width:420px;">
     <div class="brand-block">
       <div class="logo">📝</div>
       <div class="brand-name">视频转笔记</div>
     </div>
     <div class="login-title">
-      <h1>欢迎回来</h1>
-      <p>登录后即可将 B 站视频一键转为结构化笔记</p>
+      <h1>登录</h1>
+      <p>登录后额外送 1 次免费转换，之后按用量充值</p>
     </div>
     <div class="test-notice">
-      <b>测试版说明</b>：新用户免费送 1.8 元（约 3 个短视频）。
+      <b>体验账户</b>：已用完试用次数。登录后赠送 1 次，可继续使用。
     </div>
     <div class="card login-form">
       <div class="field">
@@ -53,6 +53,10 @@
       </div>
     </div>
     <div class="actions">
+      <button id="bili-cookie-btn" class="cookie-btn" title="B站账号登录状态">
+        <span class="cookie-dot" id="bili-cookie-dot"></span>
+        <span id="bili-cookie-text">B站</span>
+      </button>
       <span class="balance-chip">💰 <span id="topbar-balance">0.00</span></span>
       <button id="recharge-btn" class="btn btn-primary btn-sm">充值</button>
       <button id="logout-btn" class="btn btn-ghost btn-sm">退出</button>
@@ -63,9 +67,9 @@
   <div class="hero-card">
     <div class="hero-eyebrow">AI 智能总结</div>
     <div class="hero-title">视频 → 总结笔记</div>
-    <div class="hero-sub">粘贴 B 站视频链接，自动生成结构化 Markdown 笔记</div>
+    <div class="hero-sub">粘贴 B 站 / 抖音视频链接，自动生成结构化 Markdown 笔记</div>
     <div class="url-row">
-      <input id="url-input" type="text" placeholder="粘贴 B 站视频链接..." />
+      <input id="url-input" type="text" placeholder="粘贴 B 站 / 抖音视频链接或分享文本..." />
       <button id="start-btn" class="convert-btn">开始转换</button>
     </div>
   </div>
@@ -77,6 +81,7 @@
       <button id="manage-tags-btn" class="manage">管理 →</button>
     </div>
     <div id="preset-selector" class="tag-list"></div>
+    <button id="preview-preset-btn" class="preview-btn">👁 预览格式</button>
   </div>
 
   <!-- 余额卡 -->
@@ -113,17 +118,20 @@
       </div>
       <button class="close-btn" data-close="confirm-modal">✕</button>
     </div>
-    <div class="sec-head" style="margin:0">
+    <!-- 抖音没有分P概念，这几块会被 JS 隐藏，换成下面那行单视频信息 -->
+    <div class="sec-head" id="ep-sec-head" style="margin:0">
       <span class="title">选择要转换的分 P</span>
       <span id="selected-count" style="font-size:12px;color:var(--text-3);"></span>
     </div>
     <div id="ep-list" class="ep-list"></div>
+    <div id="single-video-info" class="hidden"></div>
     <div class="cost-section">
       <div class="cost-row"><span>当前余额</span><span class="val" id="est-balance"></span></div>
       <div class="cost-row"><span>本次费用</span><span class="val" id="est-amount" style="color:var(--amber)"></span></div>
       <div class="cost-divider"></div>
       <div class="cost-row total"><span>转换后余额</span><span class="val" id="est-after"></span></div>
     </div>
+    <div id="reuse-hint" class="warn hidden"></div>
     <div class="warn">余额充足，本次转换将从余额中扣除，失败/取消不扣费。</div>
     <div class="modal-actions">
       <button class="btn btn-ghost" data-close="confirm-modal">取消</button>
@@ -146,6 +154,15 @@
       <button class="btn btn-ghost" id="paid-video-cancel">取消转换</button>
       <button id="paid-video-confirm" class="btn btn-primary">仍要转换</button>
     </div>
+  </div>
+</div>
+
+<!-- ============ 图表大图查看 ============ -->
+<div id="chart-lightbox" class="chart-lightbox hidden">
+  <button class="chart-lightbox-close" id="chart-lightbox-close" aria-label="关闭">✕</button>
+  <div>
+    <img id="chart-lightbox-img" alt="" />
+    <div class="chart-lightbox-info" id="chart-lightbox-info"></div>
   </div>
 </div>
 
@@ -214,6 +231,30 @@
   </div>
 </div>
 
+<!-- ============ 标签格式预览弹窗 ============ -->
+<div id="preset-preview-modal" class="modal-overlay">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div>
+        <div class="eyebrow">输出格式样例</div>
+        <h2 id="preview-title">格式预览</h2>
+      </div>
+      <button class="close-btn" data-close="preset-preview-modal">✕</button>
+    </div>
+    <div class="preview-hint">
+      用一段固定的示例要点 + 当前标签的提示词生成，只为了让你看清排版结构，
+      内容与你的视频无关。
+    </div>
+    <div id="preview-body" class="markdown-body preview-body">
+      <div class="preview-loading">正在生成样例…</div>
+    </div>
+    <div class="modal-actions">
+      <button id="preview-refresh-btn" class="btn btn-ghost">换个样例</button>
+      <button class="btn btn-primary" data-close="preset-preview-modal">关闭</button>
+    </div>
+  </div>
+</div>
+
 <!-- ============ 意见反馈弹窗 ============ -->
 <div id="feedback-modal" class="modal-overlay">
   <div class="modal-card">
@@ -251,6 +292,33 @@
       <button class="close-btn" data-close="legal-modal">✕</button>
     </div>
     <div id="legal-content" class="markdown-body" style="max-height:70vh;overflow-y:auto;"></div>
+  </div>
+</div>
+
+<!-- ============ B站账号登录弹窗 ============ -->
+<div id="bili-login-modal" class="modal-overlay">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div>
+        <div class="eyebrow">B站账号</div>
+        <h2 id="bili-modal-title">登录 B站 账号</h2>
+      </div>
+      <button class="close-btn" data-close="bili-login-modal">✕</button>
+    </div>
+    <div id="bili-modal-desc" class="prompt-box">默认使用官方共享账号。登录你自己的 B站 账号后，可完整转换你已购买的付费/充电视频。</div>
+    <div class="bili-qr-wrap">
+      <img id="bili-qr-img" alt="登录二维码" />
+      <div id="bili-qr-msg" class="bili-qr-msg">加载中...</div>
+      <div id="bili-mobile-actions" class="bili-mobile-actions hidden">
+        <button id="bili-open-app-btn" class="btn btn-primary btn-sm">在 B站 App 中登录</button>
+        <button id="bili-save-qr-btn" class="btn btn-ghost btn-sm">保存二维码</button>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button id="bili-clear-btn" class="btn btn-ghost hidden">退出 B站 登录</button>
+      <button id="bili-continue-btn" class="btn btn-ghost hidden">仍然继续</button>
+      <button class="btn btn-primary" data-close="bili-login-modal">关闭</button>
+    </div>
   </div>
 </div>
 

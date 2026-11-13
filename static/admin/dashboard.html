@@ -105,6 +105,10 @@ table.data a { color: var(--primary); text-decoration: none; }
 .modal-actions { display: flex; gap: 10px; }
 .modal-actions .btn { flex: 1; }
 .table-edit-btn { height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border); background: #fff; font-size: 12px; color: var(--primary); cursor: pointer; }
+.table-dl-btn { height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border); background: #fff; font-size: 12px; color: var(--primary); cursor: pointer; white-space: nowrap; }
+.table-dl-btn:disabled { color: var(--muted, #999); cursor: default; }
+.dl-cell { white-space: nowrap; }
+.dl-cell .table-dl-btn + .table-dl-btn { margin-left: 6px; }
 </style>
 </head>
 <body>
@@ -201,11 +205,49 @@ table.data a { color: var(--primary); text-decoration: none; }
 
     <div class="section-title">🍪 B站 Cookie</div>
     <div class="chart-card" style="margin-bottom:20px;">
+      <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:14px;">
+        <span id="bili-login-status" style="font-size:14px; font-weight:600; color:var(--text-3); display:inline-flex; align-items:center; gap:6px;">
+          <span id="bili-cookie-dot" style="width:8px; height:8px; border-radius:50%; background:var(--text-4); flex-shrink:0;"></span>
+          <span id="bili-cookie-text">检查中...</span>
+        </span>
+        <button id="bili-qr-btn" style="height:36px; padding:0 16px; border-radius:10px; border:none; background:var(--primary); color:#fff; font-size:13px; font-weight:600; cursor:pointer; font-family:inherit;">📱 扫码登录</button>
+        <button id="bili-status-refresh" style="height:36px; padding:0 14px; border-radius:10px; border:1px solid var(--border); background:#fff; color:var(--text-2); font-size:13px; cursor:pointer; font-family:inherit;">刷新状态</button>
+      </div>
+      <div id="bili-qr-box" style="display:none; text-align:center; padding:16px 0;">
+        <img id="bili-qr-img" alt="登录二维码" style="width:180px; height:180px; border:1px solid var(--border); border-radius:12px; cursor:pointer;" />
+        <div id="bili-qr-msg" style="font-size:13px; color:var(--text-3); margin-top:10px;">请用手机 B站 App 扫码</div>
+        <div id="bili-mobile-actions" style="display:none; gap:10px; margin-top:12px; justify-content:center;">
+          <button id="bili-open-app-btn" style="height:40px; padding:0 18px; border-radius:10px; border:none; background:var(--primary); color:#fff; font-size:13px; font-weight:600; cursor:pointer; font-family:inherit;">在 B站 App 中登录</button>
+          <button id="bili-save-qr-btn" style="height:40px; padding:0 18px; border-radius:10px; border:1px solid var(--border); background:#fff; color:var(--text-2); font-size:13px; cursor:pointer; font-family:inherit;">保存二维码</button>
+        </div>
+        <button id="bili-qr-cancel" style="margin-top:12px; height:32px; padding:0 14px; border-radius:8px; border:1px solid var(--border); background:#fff; color:var(--text-2); font-size:12px; cursor:pointer; font-family:inherit;">取消</button>
+      </div>
       <div class="admin-form" style="align-items:flex-start;">
-        <textarea id="bili-cookie" placeholder="粘贴 B站 cookie（Netscape 格式，含 SESSDATA）" style="height:90px; padding:10px 12px; border-radius:10px; border:1px solid var(--border); font-size:13px; font-family:monospace; flex:1; min-width:300px; resize:vertical; outline:none;"></textarea>
-        <button id="bili-cookie-btn">更新 Cookie</button>
+        <textarea id="bili-cookie" placeholder="手动粘贴 B站 cookie（Netscape 格式，含 SESSDATA）—— 扫码登录失败时的兜底" style="height:90px; padding:10px 12px; border-radius:10px; border:1px solid var(--border); font-size:13px; font-family:monospace; flex:1; min-width:300px; resize:vertical; outline:none;"></textarea>
+        <button id="bili-cookie-btn">手动更新</button>
       </div>
       <div class="admin-msg" id="bili-cookie-msg"></div>
+    </div>
+
+    <div class="section-title">🎵 抖音 Cookie</div>
+    <div class="chart-card" style="margin-bottom:20px;">
+      <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:14px;">
+        <span style="font-size:14px; font-weight:600; color:var(--text-3); display:inline-flex; align-items:center; gap:6px;">
+          <span id="douyin-cookie-dot" style="width:8px; height:8px; border-radius:50%; background:var(--text-4); flex-shrink:0;"></span>
+          <span id="douyin-cookie-text">检查中...</span>
+        </span>
+        <button id="douyin-refresh-btn" style="height:36px; padding:0 16px; border-radius:10px; border:none; background:var(--primary); color:#fff; font-size:13px; font-weight:600; cursor:pointer; font-family:inherit;">🔄 自动刷新</button>
+        <button id="douyin-status-refresh" style="height:36px; padding:0 14px; border-radius:10px; border:1px solid var(--border); background:#fff; color:var(--text-2); font-size:13px; cursor:pointer; font-family:inherit;">刷新状态</button>
+      </div>
+      <div style="font-size:12px; color:var(--text-3); line-height:1.7; margin-bottom:12px;">
+        抖音解析需要 cookie（<b>不需要登录账号</b>，也不会绑定服务器 IP）。失效时系统会用无头浏览器自动重新获取。<br />
+        自动刷新不可用（或失败了）时，用这个兜底：浏览器打开 douyin.com → F12 → Network → 任意请求 → 复制 <code>Cookie</code> 请求头，粘贴到下面。
+      </div>
+      <div class="admin-form" style="align-items:flex-start;">
+        <textarea id="douyin-cookie" placeholder="手动粘贴抖音 cookie（请求头格式 k=v; k=v，或 Netscape 格式）—— 自动刷新失败时的兜底" style="height:90px; padding:10px 12px; border-radius:10px; border:1px solid var(--border); font-size:13px; font-family:monospace; flex:1; min-width:300px; resize:vertical; outline:none;"></textarea>
+        <button id="douyin-cookie-btn">手动更新</button>
+      </div>
+      <div class="admin-msg" id="douyin-cookie-msg"></div>
     </div>
   </div>
 </div>

@@ -33,8 +33,11 @@ services:
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY}
       DASHSCOPE_BASE_URL: ${DASHSCOPE_BASE_URL}
       BILI_COOKIES_FILE: /data/bili_cookies.txt
+      DOUYIN_COOKIES_FILE: /data/douyin_cookies.txt
       COOKIE_BROWSER: none
       ENABLE_LOCAL_WHISPER: "0"
+      COOKIE_ALERT_PHONE: ${COOKIE_ALERT_PHONE:-}
+      COOKIE_ALERT_TEMPLATE_CODE: ${COOKIE_ALERT_TEMPLATE_CODE:-}
     depends_on:
       - db
     restart: unless-stopped
