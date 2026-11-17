@@ -3,10 +3,11 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import psutil
-from sqlalchemy import func
+from sqlalchemy import func, or_, select, union
 
 import db
 import metrics
+import payment
 import sms
 
 BJT = timezone(timedelta(hours=8))
@@ -38,6 +39,35 @@ def _count(session, model, *filters):
     for f in filters:
         q = q.filter(f)
     return q.count()
+
+
+def _exclude_internal(user_id_col):
+    """SQL 条件：user_id 不属于内部账号（users.is_internal = TRUE）。
+
+    用 NOT IN 子查询（users.id 非空），内部账号列表为空时条件恒真，不影响原口径。
+    """
+    return ~user_id_col.in_(select(db.User.id).where(db.User.is_internal.is_(True)))
+
+
+def _external_user_filter():
+    """users 表「外部账号」条件（is_internal 为 NULL 的旧数据按外部账号算）。"""
+    return or_(db.User.is_internal.is_(None), db.User.is_internal.is_(False))
+
+
+def _active_users(session, since, external=False):
+    """活跃用户数（DAU 口径）：since 之后有行为事件或有任务的去重用户数。
+
+    external=True 时剔除内部账号。用 UNION 合并两张表再 count distinct，
+    避免「有事件又有任务」的用户被算两次。
+    """
+    internal_ids = select(db.User.id).where(db.User.is_internal.is_(True))
+    event_ids = select(db.Event.user_id).where(db.Event.created_at >= since)
+    task_ids = select(db.Task.user_id).where(db.Task.created_at >= since)
+    if external:
+        event_ids = event_ids.where(~db.Event.user_id.in_(internal_ids))
+        task_ids = task_ids.where(~db.Task.user_id.in_(internal_ids))
+    active = union(event_ids, task_ids).subquery()
+    return int(session.query(func.count()).select_from(active).scalar() or 0)
 
 
 def _day_key(ts):
@@ -139,6 +169,12 @@ def _system():
 
 
 def get_admin_stats():
+    """管理看板全量指标。打开看板时顺带做一次全局过期订单清理（幂等）。
+
+    核心指标同时给出「全部」与「剔除内部账号」两套：后者字段以 _external 结尾，
+    原有字段保持不变，避免管理端页面因字段缺失而挂掉。
+    """
+    payment.expire_stale_orders()
     session = db.get_session()
     try:
         today = _today_start()
@@ -153,6 +189,20 @@ def get_admin_stats():
         cost_today = _sum(session, db.Task.cost, db.Task.created_at >= today)
         balance_total = _sum(session, db.User.balance)
 
+        # 对外口径（剔除内部账号 id=3 之类）
+        users_total_ext = _count(session, db.User, _external_user_filter())
+        users_today_ext = _count(session, db.User, _external_user_filter(), db.User.created_at >= today)
+        active_users_today = _active_users(session, today)
+        active_users_today_ext = _active_users(session, today, external=True)
+        revenue_total_ext = -_sum(session, db.Billing.amount, db.Billing.type == "consume",
+                                  _exclude_internal(db.Billing.user_id))
+        revenue_today_ext = -_sum(session, db.Billing.amount, db.Billing.type == "consume",
+                                  db.Billing.created_at >= today,
+                                  _exclude_internal(db.Billing.user_id))
+        recharge_total_ext = _sum(session, db.Billing.amount, db.Billing.type == "recharge",
+                                  _exclude_internal(db.Billing.user_id))
+        balance_total_ext = _sum(session, db.User.balance, _external_user_filter())
+
         # 任务状态
         status = {k: _count(session, db.Task, db.Task.status == k)
                   for k in ("running", "completed", "failed", "cancelled")}
@@ -162,6 +212,16 @@ def get_admin_stats():
         denom = completed + failed + cancelled
         stale = time.time() - 600
         stuck = _count(session, db.Task, db.Task.status == "running", db.Task.updated_at < stale)
+
+        # 任务状态（对外口径）
+        tasks_total_ext = _count(session, db.Task, _exclude_internal(db.Task.user_id))
+        tasks_today_ext = _count(session, db.Task, db.Task.created_at >= today,
+                                 _exclude_internal(db.Task.user_id))
+        status_ext = {k: _count(session, db.Task, db.Task.status == k,
+                                _exclude_internal(db.Task.user_id))
+                      for k in ("running", "completed", "failed", "cancelled")}
+        completed_ext = status_ext["completed"]
+        denom_ext = status_ext["completed"] + status_ext["failed"] + status_ext["cancelled"]
 
         # 失败原因
         fail_rows = (session.query(db.Task.fail_reason, func.count())
@@ -194,12 +254,26 @@ def get_admin_stats():
                 "cost_total": round(cost_total, 4), "cost_today": round(cost_today, 4),
                 "margin_total": round(revenue_total - cost_total, 4),
                 "balance_total": round(balance_total, 2),
+                # 对外口径：剔除内部账号（is_internal = TRUE）
+                "users_total_external": users_total_ext,
+                "users_today_external": users_today_ext,
+                "active_users_today": active_users_today,
+                "active_users_today_external": active_users_today_ext,
+                "revenue_total_external": round(revenue_total_ext, 2),
+                "revenue_today_external": round(revenue_today_ext, 2),
+                "recharge_total_external": round(recharge_total_ext, 2),
+                "balance_total_external": round(balance_total_ext, 2),
             },
             "tasks": {
                 "total": sum(status.values()), "today": _count(session, db.Task, db.Task.created_at >= today),
                 "status": status,
                 "success_rate": round(completed / denom * 100, 1) if denom else 0.0,
                 "stuck": stuck,
+                # 对外口径：剔除内部账号
+                "total_external": tasks_total_ext,
+                "today_external": tasks_today_ext,
+                "completed_external": completed_ext,
+                "success_rate_external": round(completed_ext / denom_ext * 100, 1) if denom_ext else 0.0,
             },
             "recharge_intent": {
                 "clicks_total": recharge_clicks_total,
@@ -240,6 +314,7 @@ def get_table(name, page=1, page_size=20):
                     .offset(offset).limit(page_size).all())
             return _paginate(
                 [{"id": u.id, "phone": u.phone, "balance": u.balance,
+                  "is_internal": bool(u.is_internal),
                   "created_at": _fmt_ts(u.created_at)} for u in rows],
                 total, page, page_size)
 

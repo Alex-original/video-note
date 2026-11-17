@@ -324,8 +324,8 @@ async def recharge_callback(request: Request):
 
 @app.post("/api/event")
 def track_event(req: EventReq, user_id: int = Depends(get_current_user)):
-    service.track_event(user_id, req.type)
-    return {"ok": True}
+    """前端埋点上报：只接受白名单类型，未知/服务端专属类型返回 ok=False 且不入库。"""
+    return service.track_event(user_id, req.type)
 
 
 @app.post("/api/feedback")

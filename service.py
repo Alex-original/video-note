@@ -40,6 +40,27 @@ BJT = timezone(timedelta(hours=8))
 # advisory lock 只有 PostgreSQL 有；本地用 SQLite 跑测试时跳过（不影响被测逻辑）
 _IS_POSTGRES = db.engine.dialect.name == "postgresql"
 
+# ---------- 行为事件类型（集中定义，避免散落字符串）----------
+# 前端可通过 POST /api/event 上报的类型（白名单）。未知类型一律不入库，防刷库。
+CLIENT_EVENT_TYPES = frozenset({
+    "page_view",              # 页面浏览：还原「首页 → 提交」漏斗
+    "submit_click",           # 点击开始转换
+    "parse_success",          # 解析视频成功
+    "recharge_click",         # 老前端已在用，必须保留兼容
+    "recharge_order_created", # 充值订单创建（前端视角）
+})
+
+# 只允许服务端写入的权威事件：前端传同名类型会被上面的白名单拒绝。
+EVENT_TASK_CREATED = "task_created"        # 任务创建成功（缓存命中/复用不记）
+EVENT_FIRST_COMPLETE = "first_complete"    # 用户首次有任务完成
+EVENT_RECHARGE_PAID = "recharge_paid"      # 支付宝真实回调确认到账（manual 不记）
+SERVER_EVENT_TYPES = frozenset({
+    EVENT_TASK_CREATED, EVENT_FIRST_COMPLETE, EVENT_RECHARGE_PAID,
+})
+
+# 全部事件类型（看板/分析口径用）
+EVENT_TYPES = CLIENT_EVENT_TYPES | SERVER_EVENT_TYPES
+
 
 class ServiceError(Exception):
     """业务异常，main.py 里转成 HTTPException。"""
@@ -263,21 +284,105 @@ def delete_session(token):
         session.close()
 
 
-def track_event(user_id, event_type):
-    """记录用户行为事件（如充值点击），用于统计充值意愿。"""
+def _insert_event(user_id, event_type):
+    """向 events 表写一条事件。埋点失败只打日志、不抛异常（不能影响主流程）。"""
     if not user_id or not event_type:
-        return
+        return False
     session = db.get_session()
     try:
         session.add(db.Event(user_id=user_id, type=event_type, created_at=time.time()))
         session.commit()
+        return True
+    except Exception as e:
+        session.rollback()
+        print(f"[埋点] 写入失败 user_id={user_id} type={event_type}: {type(e).__name__}: {e}", flush=True)
+        return False
     finally:
         session.close()
 
 
+def track_event(user_id, event_type):
+    """记录前端上报的行为事件，返回 /api/event 的响应体。
+
+    只接受 CLIENT_EVENT_TYPES 里的类型；task_created / first_complete / recharge_paid
+    属于服务端权威事件，前端同名上报也按未知类型拒绝（不入库）。
+    埋点失败返回 ok=False 但不影响接口本身（HTTP 仍 200）。
+    """
+    event_type = (event_type or "").strip()
+    if event_type not in CLIENT_EVENT_TYPES:
+        return {"ok": False, "reason": "unknown_type"}
+    if not user_id:
+        return {"ok": False, "reason": "no_user"}
+    if not _insert_event(user_id, event_type):
+        return {"ok": False, "reason": "write_failed"}
+    return {"ok": True}
+
+
+def record_task_created(user_id):
+    """服务端权威事件：任务创建成功时记一条（缓存命中/复用不记）。"""
+    _insert_event(user_id, EVENT_TASK_CREATED)
+
+
+def record_recharge_paid(user_id):
+    """服务端权威事件：支付宝真实回调确认到账时记一条（manual 模拟支付不记）。"""
+    _insert_event(user_id, EVENT_RECHARGE_PAID)
+
+
+def record_first_complete(user_id, task_id):
+    """服务端权威事件：用户第一次有任务完成时记一条，后续完成不再记。
+
+    独立事务内先锁 users 行（PostgreSQL SELECT ... FOR UPDATE；SQLite 本地调试无锁），
+    再统计该用户「除本任务外」的 completed 任务数，只有 0 条才写事件。
+    并发下后到的事务会等前一个提交，所以不会重复记；判断与插入在同一事务内完成。
+    极端时序下宁可少记（两个都判成「已有完成」）也不重复记。
+    埋点异常只打日志，不影响任务完成。
+    """
+    if not user_id or not task_id:
+        return False
+    session = db.get_session()
+    try:
+        (session.query(db.User)
+         .filter(db.User.id == user_id)
+         .with_for_update()
+         .first())
+        other_completed = (session.query(db.Task)
+                           .filter(db.Task.user_id == user_id,
+                                   db.Task.status == "completed",
+                                   db.Task.id != task_id)
+                           .count())
+        if other_completed:
+            session.rollback()  # 不是首次完成，释放行锁即可
+            return False
+        session.add(db.Event(user_id=user_id, type=EVENT_FIRST_COMPLETE,
+                             created_at=time.time()))
+        session.commit()
+        return True
+    except Exception as e:
+        session.rollback()
+        print(f"[埋点] first_complete 写入失败 user_id={user_id} task_id={task_id}: "
+              f"{type(e).__name__}: {e}", flush=True)
+        return False
+    finally:
+        session.close()
+
+
+def _to_bool(value):
+    """管理端编辑用的布尔转换：接受 true/false、1/0、yes/no 等常见写法。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "y", "on", "是"):
+        return True
+    if text in ("0", "false", "no", "n", "off", "否", ""):
+        return False
+    raise ValueError(f"无法解析为布尔值: {value}")
+
+
 # 管理员可直接编辑的表和字段（白名单，防止误改 id/token/时间戳等）
 EDITABLE_FIELDS = {
-    "users": {"balance": float, "phone": str},
+    "users": {"balance": float, "phone": str, "is_internal": _to_bool},
     "tasks": {"status": str, "title": str},
     "orders": {"status": str},
     "billing": {"amount": float, "type": str},
@@ -1210,6 +1315,8 @@ def start_conversion(url, page_numbers, preset_name, user_id):
     finally:
         session.close()
 
+    # 服务端权威事件：只有真正新建了任务才记（上面的缓存复用分支已提前 return）
+    record_task_created(user_id)
     stop_event = _register_stop_event(task_id)
     threading.Thread(
         target=_run_task,
@@ -1251,6 +1358,8 @@ def _run_task(task_id, user_id, url, stop_event, page_numbers, merge_prompt, amo
                     _consume_free_quota(user_id)
                 else:
                     _charge(user_id, task_id, amount)
+                # 服务端权威事件：仅该用户第一次有任务完成时记一条
+                record_first_complete(user_id, task_id)
                 return
             _update_task(task_id, status="running", message=ev["message"])
     except vn.CancelledError:
@@ -1506,6 +1615,8 @@ def refund_order(phone, out_trade_no, refund_amount=None, refund_reason="用户�
 def create_recharge_order(amount, user_id, is_pc=True):
     if not user_id:
         raise ServiceError("请先登录")
+    # 下单前先清掉该用户已过期的 pending 订单，避免用户同时挂一堆无效订单
+    payment.expire_stale_orders(user_id)
     session = db.get_session()
     try:
         user = session.get(db.User, user_id)
@@ -1527,6 +1638,8 @@ def create_recharge_order(amount, user_id, is_pc=True):
 
 
 def order_status(user_id, order_id):
+    # 查询前先清理该用户的过期订单：过期订单返回 status="expired" 让前端提示重新生成
+    payment.expire_stale_orders(user_id)
     session = db.get_session()
     try:
         order = session.get(db.Order, order_id)

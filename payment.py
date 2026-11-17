@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
+from sqlalchemy import update
 
 import db
 
@@ -158,6 +159,57 @@ def create_order(user_id, amount, is_pc=True):
         session.close()
 
 
+def expire_stale_orders(user_id=None):
+    """把已过 expire_at 的 pending 订单批量置为 expired，返回本次过期的订单 id 列表。
+
+    幂等：只匹配 status='pending' 且 expire_at 非空的订单，重复调用不会重复处理；
+    已支付/已过期/已失败的订单一律不动。user_id 为空时清理全库（看板入口用）。
+    先查 id 再按 id + status='pending' 更新，避免「查完到改之间刚好支付成功」被误改。
+    """
+    now = time.time()
+    session = db.get_session()
+    try:
+        query = session.query(db.Order.id).filter(
+            db.Order.status == "pending",
+            db.Order.expire_at.isnot(None),
+            db.Order.expire_at < now,
+        )
+        if user_id:
+            query = query.filter(db.Order.user_id == user_id)
+        ids = [row[0] for row in query.all()]
+        if ids:
+            session.execute(
+                update(db.Order)
+                .where(db.Order.id.in_(ids), db.Order.status == "pending")
+                .values(status="expired")
+            )
+            session.commit()
+            print(f"[订单过期] 清理 {len(ids)} 笔 pending 订单 "
+                  f"user_id={user_id or '全部'} ids={ids}", flush=True)
+        return ids
+    except Exception as e:
+        session.rollback()
+        print(f"[订单过期] 清理失败 user_id={user_id or '全部'}: "
+              f"{type(e).__name__}: {e}", flush=True)
+        return []
+    finally:
+        session.close()
+
+
+def _record_paid_event(user_id):
+    """记录 recharge_paid 服务端事件（仅支付宝真实回调到账时调用）。
+
+    payment 被 service 顶层导入，这里延迟导入 service 避免循环依赖；
+    埋点失败只打日志，绝不能影响「已充值成功」这件事。
+    """
+    try:
+        import service  # noqa: WPS433 —— 延迟导入，规避 service → payment 的循环
+        service.record_recharge_paid(user_id)
+    except Exception as e:
+        print(f"[埋点] recharge_paid 记录失败 user_id={user_id}: "
+              f"{type(e).__name__}: {e}", flush=True)
+
+
 def mark_paid(out_trade_no, transaction_id, provider="manual", expected_amount=None):
     """支付回调确认：幂等充值。重复回调不重复到账，返回是否本次实际充值。
 
@@ -185,13 +237,17 @@ def mark_paid(out_trade_no, transaction_id, provider="manual", expected_amount=N
         order.transaction_id = transaction_id
         order.provider = provider
         order.paid_at = time.time()
+        paid_user_id = order.user_id
         user = session.get(db.User, order.user_id)
         if user:
             user.balance = round(user.balance + order.amount, 2)
         session.add(db.Billing(user_id=order.user_id, amount=order.amount,
                                type="recharge", created_at=time.time()))
         session.commit()
-        print(f"[mark_paid] 充值成功 user_id={order.user_id} amount={order.amount} out_trade_no={out_trade_no}", flush=True)
+        print(f"[mark_paid] 充值成功 user_id={paid_user_id} amount={order.amount} out_trade_no={out_trade_no}", flush=True)
+        # 服务端权威事件：只记支付宝真实回调，manual 模拟支付不记
+        if provider == "alipay":
+            _record_paid_event(paid_user_id)
         return True
     finally:
         session.close()

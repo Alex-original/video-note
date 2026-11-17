@@ -43,6 +43,8 @@
 
 <!-- ============ 主视图 ============ -->
 <div id="main-view" class="container hidden">
+  <!-- 页面内提示条：已经弹过窗的事（如额度用尽）改用这里提醒，不再反复打断 -->
+  <div id="inline-tip" class="inline-tip hidden"></div>
   <!-- 顶部栏 -->
   <div class="topbar">
     <div class="user">
@@ -69,7 +71,9 @@
     <div class="hero-title">视频 → 总结笔记</div>
     <div class="hero-sub">粘贴 B 站 / 抖音视频链接，自动生成结构化 Markdown 笔记</div>
     <div class="url-row">
-      <input id="url-input" type="text" placeholder="粘贴 B 站 / 抖音视频链接或分享文本..." />
+      <input id="url-input" type="text" autofocus
+             aria-label="视频链接（B 站 / 抖音）"
+             placeholder="粘贴 B 站视频链接，例如 https://www.bilibili.com/video/BV1xx411c7mD" />
       <button id="start-btn" class="convert-btn">开始转换</button>
     </div>
   </div>
@@ -80,6 +84,7 @@
       <span class="title">输出标签 / 格式</span>
       <button id="manage-tags-btn" class="manage">管理 →</button>
     </div>
+    <div id="preset-hint" class="preset-hint">可选：不选则用默认模板</div>
     <div id="preset-selector" class="tag-list"></div>
     <button id="preview-preset-btn" class="preview-btn">👁 预览格式</button>
   </div>
@@ -132,8 +137,9 @@
       <div class="cost-row total"><span>转换后余额</span><span class="val" id="est-after"></span></div>
     </div>
     <div id="reuse-hint" class="warn hidden"></div>
-    <div class="warn">余额充足，本次转换将从余额中扣除，失败/取消不扣费。</div>
+    <div id="balance-warn" class="warn">余额充足，本次转换将从余额中扣除，失败/取消不扣费。</div>
     <div class="modal-actions">
+      <button id="confirm-recharge-btn" class="btn btn-ghost hidden">去充值</button>
       <button class="btn btn-ghost" data-close="confirm-modal">取消</button>
       <button id="confirm-convert-btn" class="btn btn-primary">确认转换</button>
     </div>

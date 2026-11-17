@@ -11,6 +11,7 @@ let phone = localStorage.getItem(PHONE_KEY) || '';
 let presets = [];
 let currentPreset = '';
 let balance = 0;
+let freeQuota = 0;             // 登录用户剩余免费次数（>0 时后端本次不扣余额）
 let parsedVideo = null;       // 当前解析的视频 {bvid,title,owner,pages}
 let selectedPages = new Set(); // 选中的分P
 let rechargeAmount = 30;       // 充值金额
@@ -18,6 +19,10 @@ let rechargeOrderId = null;    // 当前充值订单
 let rechargePollTimer = null;  // 支付到账轮询
 let pollTimer = null;
 let lastTasks = [];            // 最近一次任务列表
+let rechargeNudged = false;    // 确认弹窗里被提示过「余额不足」→ 顶栏充值入口开始显示
+let pageViewTracked = false;   // page_view 每次页面加载只报一次（刷新算一次）
+let guestLoginPrompted = false; // 游客额度用尽：同一会话只自动弹一次登录
+let inlineTipTimer = null;     // 页面内提示条的自动消失定时器
 let confirmingTaskId = null;   // 当前待确认的付费视频任务
 let expandedPreview = {};      // taskId -> 预览内容
 let biliQrTimer = null;        // B站扫码轮询定时器
@@ -179,14 +184,19 @@ function enterMain() {
     $('avatar').textContent = '登录';
     $('topbar-phone').textContent = '体验账户';
   }
-  // 未登录时「退出」「充值」没有意义，隐藏掉
+  // 未登录时「退出」没有意义，隐藏掉；「充值」按新规则（见 updateRechargeVisibility）决定
   $('logout-btn').classList.toggle('hidden', !loggedIn);
-  $('recharge-btn').classList.toggle('hidden', !loggedIn);
+  updateRechargeVisibility();
+  // autofocus 属性在 #main-view 还是 display:none 时会被浏览器忽略，这里补一次；
+  // 移动端不抢焦点——一进页面就弹起键盘会把首屏的输入框和按钮顶上去。
+  if (!isMobile()) $('url-input').focus();
   loadBiliStatus();
   loadPresets().then(() => refreshTasks());
   startPolling();
   resumePendingOrder();
   refreshQuota();
+  // 每次页面加载记一次 page_view（enterMain 在登录/退出后还会再调，用标志防重）
+  if (!pageViewTracked) { pageViewTracked = true; trackEvent('page_view'); }
 }
 
 /* 顶部显示剩余次数 / 余额 */
@@ -194,6 +204,7 @@ async function refreshQuota() {
   try {
     const q = await api('/me');
     if (!q) return;
+    freeQuota = q.free_quota || 0;
     if (q.is_guest) {
       $('topbar-phone').textContent = `体验账户 · 剩 ${q.remaining}/${q.total} 次`;
     } else if ((q.free_quota || 0) > 0) {
@@ -322,8 +333,10 @@ async function deletePreset(idx) {
 async function startConvert() {
   const url = $('url-input').value.trim();
   if (!url) { alert('请先粘贴视频链接'); return; }
+  trackEvent('submit_click');   // 通过前端校验才记：用来区分「没点」和「点了没解析成功」
   try {
     parsedVideo = await api('/convert/parse', { method: 'POST', body: JSON.stringify({ url }) });
+    trackEvent('parse_success');  // 解析成功才记：解析失败时这行不会执行
     selectedPages = new Set(parsedVideo.pages.map(p => p.page));
     $('confirm-title').textContent = parsedVideo.title;
     renderEpList();
@@ -396,6 +409,19 @@ function updateEstimate() {
     el.className = 'warn hidden';
     el.textContent = '';
   }
+
+  // 余额不足本次费用：除了提示，在弹窗里给一个「去充值」出口。
+  // 游客不能充值，只对登录用户判断；有免费次数的用户后端本次不扣余额，不算余额不足。
+  const notEnough = !!token && !freeQuota && amount > balance;
+  $('balance-warn').textContent = notEnough
+    ? `余额不足：本次需 ${fmtMoney(amount)}，当前余额 ${fmtMoney(balance)}，充值后可继续转换。`
+    : '余额充足，本次转换将从余额中扣除，失败/取消不扣费。';
+  $('balance-warn').classList.toggle('insufficient', notEnough);
+  $('confirm-recharge-btn').classList.toggle('hidden', !notEnough);
+  if (notEnough) {
+    rechargeNudged = true;   // 被提示过余额不足 → 顶栏充值入口开始出现
+    updateRechargeVisibility();
+  }
 }
 
 async function confirmConvert() {
@@ -430,7 +456,14 @@ async function doStartConvert() {
     // 体验次数用完 / 超时长：直接引导登录，这是转化点
     if (/试用次数已用完|体验模式单次限/.test(e.message)) {
       closeModal('confirm-modal');
-      openModal('login-view');
+      // 同一会话只自动弹一次登录窗；之后再遇到就用页面内提示条，
+      // 否则用户每点一次「开始转换」都被弹窗糊一脸。
+      if (!guestLoginPrompted) {
+        guestLoginPrompted = true;
+        openModal('login-view');
+      } else {
+        showInlineTip(e.message + '（点右上角「登录」继续）');
+      }
       return;
     }
     alert(e.message);
@@ -575,6 +608,8 @@ async function refreshTasks() {
     if (!tasksEqual(r.tasks || [], lastTasks)) {
       renderTasks(r.tasks || []);
     }
+    updateRechargeVisibility();          // 余额和任务都刷新了，充值入口是否出现跟着变
+    if (parsedVideo) updateEstimate();   // 充值后余额变了，确认弹窗里的费用提示要跟着更新
     checkConfirmTasks(r.tasks || []);
   } catch (e) { /* 轮询静默失败 */ }
 }
@@ -851,10 +886,26 @@ function continueConvertAnyway() {
   doStartConvert();
 }
 
-/* ---------- 充值 ---------- */
+/* ---------- 埋点 / 充值 ---------- */
+/* 静默上报：失败绝不影响主流程。这里不再按 `if (!token) return` 提前返回——游客（体验账户）
+   在 users 表里也是一行，api() 会带 X-Guest-Key。原来直接返回会把游客的 page_view /
+   submit_click 全部丢掉，漏斗第一步就断了。这里只报前端行为；任务完成、付费到账这类
+   结果由后端权威记录，前端不要上报。 */
 async function trackEvent(type) {
-  if (!token) return;
   try { await api('/event', { method: 'POST', body: JSON.stringify({ type }) }); } catch (e) { /* 静默 */ }
+}
+
+/* 充值入口默认不在顶栏常驻：用户还没体验到价值就被推充值，26 个点过充值的人里有 14 个
+   从没建过任务。只在「用过至少一个任务、余额还见底」或「确认弹窗里刚被提示余额不足」时
+   出现；游客不能充值，永不显示。 */
+const RECHARGE_MIN_BALANCE = 1.2;   // 一单 15 分钟的费用，余额低于它就算见底
+
+function updateRechargeVisibility() {
+  const btn = $('recharge-btn');
+  if (!btn) return;
+  const hasCompleted = lastTasks.some(t => t.status === 'completed');
+  const show = !!token && (rechargeNudged || (balance < RECHARGE_MIN_BALANCE && hasCompleted));
+  btn.classList.toggle('hidden', !show);
 }
 
 function openRecharge() {
@@ -869,7 +920,7 @@ function openRecharge() {
 }
 
 function updateRechargeUI() {
-  document.querySelectorAll('.amt').forEach(el => {
+  document.querySelectorAll('#recharge-modal .amt').forEach(el => {
     const a = Number(el.dataset.amount);
     el.classList.toggle('active', a === rechargeAmount);
   });
@@ -907,6 +958,13 @@ function pollOrderStatus() {
         $('recharge-msg').textContent = `充值成功，当前余额 ${fmtMoney(r.balance)}`;
         rechargeOrderId = null;
         refreshTasks();
+      } else if (r.status === 'expired') {
+        // 二维码过期：停止轮询、收起二维码、清掉订单号，让「去支付」能重新下单
+        stopRechargePoll();
+        hideRechargeQr();
+        rechargeOrderId = null;
+        $('recharge-msg').textContent = '二维码已过期，请重新生成';
+        updateRechargeUI();
       }
     } catch (e) { /* 轮询静默失败 */ }
   }, 2000);
@@ -917,6 +975,9 @@ async function pay() {
     try {
       const r = await api('/recharge/order', { method: 'POST', body: JSON.stringify({ amount: rechargeAmount }) });
       rechargeOrderId = r.order_id;
+      // 建单成功即记（漏斗：充值点击 → 建单）。不 await：下面可能立刻跳转支付宝，
+      // 埋点不能卡住主流程；请求已经发出去了，服务端会收到。
+      trackEvent('recharge_order_created');
       // 已配置支付宝 → 跳转到手机网站支付收银台；未配置 → 走模拟支付兜底
       if (r.pay_url) {
         localStorage.setItem(PENDING_ORDER_KEY, String(rechargeOrderId));
@@ -946,6 +1007,8 @@ async function resumePendingOrder() {
         clearInterval(timer);
         alert(`充值成功，当前余额 ${fmtMoney(r.balance)}`);
         refreshTasks();
+      } else if (r.status === 'expired') {
+        clearInterval(timer);   // 回跳时订单已过期：不用再轮询，也别再弹「等待到账」
       }
     } catch (e) { /* 轮询静默失败 */ }
   }, 2000);
@@ -953,6 +1016,16 @@ async function resumePendingOrder() {
 }
 
 /* ---------- 弹窗 ---------- */
+/* 页面内提示条：同一件事已经弹过一次窗，就只在页面上提醒，不再反复打断 */
+function showInlineTip(text) {
+  const el = $('inline-tip');
+  if (!el) return;
+  el.textContent = text;
+  el.classList.remove('hidden');
+  if (inlineTipTimer) clearTimeout(inlineTipTimer);
+  inlineTipTimer = setTimeout(() => el.classList.add('hidden'), 8000);
+}
+
 function openModal(id) { $(id).classList.add('show'); }
 function closeModal(id) {
   $(id).classList.remove('show');
@@ -1017,6 +1090,8 @@ document.addEventListener('DOMContentLoaded', () => {
   $('paid-video-confirm').addEventListener('click', confirmPaidVideo);
   $('paid-video-cancel').addEventListener('click', cancelPaidVideo);
   $('recharge-btn').addEventListener('click', openRecharge);
+  // 确认弹窗里的「去充值」＝原充值弹窗 + recharge_click（openRecharge 里已经上报）
+  $('confirm-recharge-btn').addEventListener('click', openRecharge);
   $('pay-btn').addEventListener('click', pay);
   $('manage-tags-btn').addEventListener('click', openTagsModal);
   $('preview-preset-btn').addEventListener('click', () => previewPreset(false));
@@ -1032,7 +1107,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('fb-submit').addEventListener('click', submitFeedback);
 
   // 充值金额选择
-  document.querySelectorAll('.amt').forEach(el => el.addEventListener('click', () => {
+  document.querySelectorAll('#recharge-modal .amt').forEach(el => el.addEventListener('click', () => {
     rechargeAmount = Number(el.dataset.amount);
     rechargeOrderId = null;
     stopRechargePoll();

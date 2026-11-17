@@ -133,6 +133,13 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
   #mgr-list .mgr-card { padding: 14px; gap: 10px; }
   #mgr-list .mgr-card textarea { min-height: max(120px, calc(44vh - 158px)); font-size: 13px; }
   #tags-modal .modal-head h2 { font-size: 17px; }
+
+  /* 首屏：小屏上收紧容器/顶栏/hero 的间距，保证「输入框 + 开始转换」
+     在 100vh 内可见，不被顶栏和 hero 的说明文字挤到折叠线以下。
+     只动 padding/margin/gap，不改结构。 */
+  .container { padding: 12px 14px 40px; }
+  .topbar { margin-bottom: 12px; }
+  .hero-card { padding: 16px; gap: 12px; }
 }
 
 /* 预览格式按钮：跟在标签 pills 下面，轻量但可点 */
@@ -159,7 +166,7 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 .hero-title { font-size: 22px; font-weight: 700; }
 .hero-sub { font-size: 13px; color: var(--primary-200); line-height: 1.5; }
 .url-row { display: flex; align-items: center; gap: 4px; height: 48px; background: #fff; border-radius: 12px; padding: 4px; }
-.url-row input { flex: 1; height: 40px; border: none; outline: none; padding: 0 12px; font-size: 14px; font-family: inherit; color: var(--text-1); background: transparent; }
+.url-row input { flex: 1; min-width: 0; height: 40px; border: none; outline: none; padding: 0 12px; font-size: 14px; font-family: inherit; color: var(--text-1); background: transparent; }
 .url-row input::placeholder { color: var(--text-4); }
 .convert-btn { height: 40px; padding: 0 16px; border-radius: 8px; background: var(--primary); color: #fff; font-size: 14px; font-weight: 600; border: none; cursor: pointer; white-space: nowrap; font-family: inherit; }
 
@@ -234,6 +241,8 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 .warn { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; border-radius: 8px; background: #FFFBEB; border: 1px solid #FCD34D; font-size: 12px; font-weight: 500; color: #92400E; line-height: 1.5; }
 .warn.reuse-ok { background: #ECFDF5; border-color: #6EE7B7; color: #065F46; margin-bottom: 8px; }
 .warn.reuse-warn { background: #FEF2F2; border-color: #FCA5A5; color: #991B1B; margin-bottom: 8px; }
+/* 余额不足：改成红字提示，和「余额充足」的黄色提示区分开 */
+.warn.insufficient { background: var(--red-soft); border-color: #FCA5A5; color: #991B1B; }
 
 .modal-actions { display: flex; gap: 12px; }
 .modal-actions .btn { flex: 1; height: 48px; font-size: 14px; }
@@ -241,11 +250,13 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 /* 充值弹窗 */
 .billing-info { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border-radius: 10px; background: var(--primary-100); border: 1px solid var(--primary-200); font-size: 12px; font-weight: 500; color: #3730A3; line-height: 1.6; }
 .amount-grid { display: flex; gap: 10px; }
-.amt { flex: 1; height: 68px; border-radius: 10px; border: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; background: #fff; cursor: pointer; font-family: inherit; }
-.amt .val { font-size: 18px; font-weight: 700; }
-.amt .hint { font-size: 11px; color: var(--text-4); }
-.amt.active { background: var(--primary-100); border: 2px solid var(--primary); }
-.amt.active .val { color: var(--primary); }
+/* 充值弹窗的金额选择器。必须限定在 #recharge-modal 内：余额卡里的
+   <span class="amt" id="balance-amt"> 也用 .amt，全局写会把它变成一个 68px 白块。 */
+#recharge-modal .amt { flex: 1; height: 68px; border-radius: 10px; border: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; background: #fff; cursor: pointer; font-family: inherit; }
+#recharge-modal .amt .val { font-size: 18px; font-weight: 700; }
+#recharge-modal .amt .hint { font-size: 11px; color: var(--text-4); }
+#recharge-modal .amt.active { background: var(--primary-100); border: 2px solid var(--primary); }
+#recharge-modal .amt.active .val { color: var(--primary); }
 
 /* 标签管理 */
 /* 列表内部滚动，标题和「新建标签」固定在头尾。
@@ -308,8 +319,17 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 }
 .test-notice b { font-weight: 700; }
 
+/* 页面内提示条：同一件事已经弹过窗，就只在页面上提示（不再反复打断） */
+.inline-tip {
+  margin-bottom: 12px; padding: 10px 14px; border-radius: 10px;
+  background: #EFF6FF; border: 1px solid #BFDBFE; color: #1E40AF;
+  font-size: 13px; line-height: 1.5;
+}
+
 /* 输出标签 pills */
 .tag-list { display: flex; gap: 10px; flex-wrap: wrap; }
+/* 标签是可选项：说明文字弱化，别在首屏跟「开始转换」抢注意力 */
+.preset-hint { font-size: 12px; color: var(--text-4); line-height: 1.5; margin: -2px 0 8px; }
 .tag-pill {
   display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 14px;
   border-radius: 10px; background: #F9FAFB; border: 1px solid var(--border);

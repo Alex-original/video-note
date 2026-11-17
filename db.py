@@ -33,6 +33,8 @@ class User(Base):
     quota_used = Column(Integer, nullable=False, default=0)    # 游客已成功的转换次数
     quota_total = Column(Integer, nullable=False, default=2)   # 游客总配额（一次性，不重置）
     free_quota = Column(Integer, nullable=False, default=0)    # 登录赠送的免费次数
+    # 内部账号（老板/测试号）：对外看板统计时剔除，避免污染真实数据
+    is_internal = Column(Boolean, nullable=False, default=False)
 
 
 class Task(Base):
@@ -188,6 +190,8 @@ def init_db():
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS quota_used INTEGER DEFAULT 0"))
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS quota_total INTEGER DEFAULT 2"))
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_quota INTEGER DEFAULT 0"))
+        # 内部账号标记：旧库补列（DEFAULT FALSE，存量用户默认都算外部账号）
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_internal BOOLEAN DEFAULT FALSE"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_guest_key ON users (guest_key)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_ip ON users (ip)"))
         conn.execute(text("ALTER TABLE sms_codes ADD COLUMN IF NOT EXISTS created_at DOUBLE PRECISION"))
