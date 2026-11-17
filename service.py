@@ -952,21 +952,127 @@ def send_code(phone):
     return msg
 
 
-def _merge_guest_tasks(session, guest_id, user_id):
-    """把游客转的任务迁到登录账号。
+def _merge_guest_tasks(session, guest_ids, user_id):
+    """把游客行（可能有多行影子行）的任务迁到登录账号，返回实际搬动的条数。
 
     逐条用 SAVEPOINT：撞 uniq_task_running（同一视频已有进行中任务）时只跳过那一条，
-    不能整批回滚把前面的也丢掉。
+    不能整批回滚把前面的也丢掉。只改 user_id 已是登录账号的行不会被查出来，所以重复
+    登录不会重复搬（幂等）。事务由 _merge_guest_accounts 统一提交，这样 advisory lock
+    能一直持有到整轮合并结束。
     """
     moved = 0
-    for t in session.query(db.Task).filter(db.Task.user_id == guest_id).all():
+    for guest_id in guest_ids:
+        tasks = (session.query(db.Task)
+                 .filter(db.Task.user_id == guest_id)
+                 .order_by(db.Task.id)
+                 .all())
+        for t in tasks:
+            try:
+                with session.begin_nested():
+                    t.user_id = user_id
+                moved += 1
+            except IntegrityError:
+                continue
+    return moved
+
+
+# 影子游客行上可能挂着引用的表（都要归并到登录账号，否则删行会撞外键）
+_GUEST_REF_MODELS = (
+    db.Event, db.Billing, db.Session, db.Preset, db.Order, db.Feedback,
+)
+
+
+def _merge_guest_refs(session, guest_ids, user_id):
+    """把影子游客行上的其它引用（事件/账单/会话/标签/订单/反馈）改挂到登录账号。
+
+    返回 {表名: 搬迁条数}。先归并引用再删行，能避免外键报错丢掉数据。
+    """
+    counts = {}
+    for model in _GUEST_REF_MODELS:
+        total = 0
+        for guest_id in guest_ids:
+            try:
+                with session.begin_nested():
+                    total += (session.query(model)
+                              .filter(model.user_id == guest_id)
+                              .update({model.user_id: user_id}, synchronize_session=False))
+            except IntegrityError:
+                continue
+        counts[model.__tablename__] = total
+    return counts
+
+
+def _drop_guest_rows(session, guest_ids):
+    """删除已经并空的影子游客行，返回 (删除数, 降级数)。
+
+    删不掉（仍有外键引用）时把 guest_key 置 NULL 保留行，绝不为清理丢数据。
+    """
+    deleted = downgraded = 0
+    for guest_id in guest_ids:
         try:
             with session.begin_nested():
-                t.user_id = user_id
-            moved += 1
-        except IntegrityError:
+                session.query(db.User).filter(db.User.id == guest_id).delete(
+                    synchronize_session=False)
+            deleted += 1
             continue
-    session.commit()
+        except IntegrityError as e:
+            print(f"[登录合并] 影子游客行 {guest_id} 删除失败（外键引用），改为置空 guest_key：{e}",
+                  flush=True)
+        except Exception as e:
+            print(f"[登录合并] 影子游客行 {guest_id} 删除异常，改为置空 guest_key：{e}", flush=True)
+        try:
+            with session.begin_nested():
+                session.query(db.User).filter(db.User.id == guest_id).update(
+                    {db.User.guest_key: None}, synchronize_session=False)
+            downgraded += 1
+        except Exception as e:
+            print(f"[登录合并] 影子游客行 {guest_id} 降级失败，保留原样：{e}", flush=True)
+    return deleted, downgraded
+
+
+def _merge_guest_accounts(session, guest_key, user_id):
+    """把该 guest_key 下**所有**游客行的数据并进登录账号，返回实际搬动的任务数。
+
+    以前只取 .first() 一行：命中的是空行时，另一个影子行里的任务就漏搬，用户看到的
+    就是「体验任务消失」（生产：游客 168 的任务 205 至今留在游客名下）。现在遍历全部
+    游客行，搬完任务再归并其它引用。
+
+    canonical（= get_or_create_guest 会命中的那行，即 id 最小）**保留不删**，只把
+    quota_used 封顶，其它影子行才删除。原因：如果把游客行全删了，用户退出登录后同一个
+    guest_key 会重新建号、又白拿 GUEST_QUOTA 次体验额度，GUEST_IP_QUOTA 的合计也会被
+    重置；保留已用完额度的 canonical 行（含 ip）就把这条路堵上了。
+    重复登录时任务已是登录账号的、影子行已删，只剩 quota 封顶这一步幂等操作。
+    """
+    _lock_guest_key(session, guest_key)
+    guests = (session.query(db.User)
+              .filter(db.User.guest_key == guest_key,
+                      db.User.is_guest == True,
+                      db.User.id != user_id)
+              .order_by(db.User.id)
+              .all())
+    # 先取出 id / 配额：后面 commit 会让 ORM 对象过期，删行后再读属性会报 ObjectDeletedError
+    guest_ids = [g.id for g in guests]
+    if not guest_ids:
+        return 0
+    canonical_id = guest_ids[0]   # get_or_create_guest 命中的就是它，保留
+    shadow_ids = guest_ids[1:]    # 其余影子行合并完删除
+    quota_sum = sum((g.quota_used or 0) for g in guests)
+    quota_total = guests[0].quota_total or GUEST_QUOTA
+    quota_after = min(quota_sum, quota_total)
+    try:
+        moved = _merge_guest_tasks(session, guest_ids, user_id)
+        refs = _merge_guest_refs(session, guest_ids, user_id)
+        session.query(db.User).filter(db.User.id == canonical_id).update(
+            {db.User.quota_used: quota_after}, synchronize_session=False)
+        deleted, downgraded = _drop_guest_rows(session, shadow_ids)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    print(f"[登录合并] guest_key={guest_key} → user_id={user_id} "
+          f"canonical=#{canonical_id}(保留) 影子行={shadow_ids} 搬任务={moved} "
+          f"其它引用={refs} 配额={quota_sum}→{quota_after} "
+          f"删除行={deleted} 降级行={downgraded}", flush=True)
     return moved
 
 
@@ -982,6 +1088,7 @@ def login(phone, code, guest_key=""):
     if not sms.verify_code(phone, code):
         raise ServiceError("验证码错误或已过期")
 
+    merged_tasks = 0
     session = db.get_session()
     try:
         user = session.query(db.User).filter(db.User.phone == phone).first()
@@ -995,12 +1102,13 @@ def login(phone, code, guest_key=""):
         # 把当前浏览器的游客任务合并到登录账号
         guest_key = (guest_key or "").strip()
         if guest_key:
-            guest = (session.query(db.User)
-                     .filter(db.User.guest_key == guest_key,
-                             db.User.is_guest == True,
-                             db.User.id != user_id).first())
-            if guest:
-                _merge_guest_tasks(session, guest.id, user_id)
+            try:
+                merged_tasks = _merge_guest_accounts(session, guest_key, user_id)
+            except Exception as e:
+                # 合并失败不能让用户登不进来；打出日志，下次登录会接着搬（幂等）
+                session.rollback()
+                print(f"[登录合并] 失败（登录继续）：guest_key={guest_key} "
+                      f"user_id={user_id} {e}", flush=True)
     finally:
         session.close()
 
@@ -1010,23 +1118,58 @@ def login(phone, code, guest_key=""):
     can_recharge = phone not in blacklist and (not whitelist or phone in whitelist)
     q = guest_quota_info(user_id) or {}
     return {"token": token, "phone": phone, "can_recharge": can_recharge,
-            "free_quota": q.get("free_quota", 0), "balance": q.get("balance", 0.0)}
+            "free_quota": q.get("free_quota", 0), "balance": q.get("balance", 0.0),
+            # 本次登录实际搬过来的体验任务数，前端用来提示「已同步 N 个体验任务」
+            "merged_tasks": int(merged_tasks or 0)}
 
 
 # ---------- 体验账户（游客）----------
+def _find_guest(session, guest_key):
+    """按 guest_key 取游客行（确定性：统一取 id 最小的那一行）。
+
+    以前是裸 .first()，没有 ORDER BY：命中的行由执行计划决定（生产是 Bitmap Heap
+    Scan），行顺序会随更新/VACUUM 变化——同一个浏览器两次刷新可能看到不同账户。
+    """
+    return (session.query(db.User)
+            .filter(db.User.guest_key == guest_key, db.User.is_guest == True)
+            .order_by(db.User.id)
+            .first())
+
+
+def _lock_guest_key(session, guest_key):
+    """把同一 guest_key 的「查游客 + 建游客」串行化（事务级 advisory lock）。
+
+    锁随事务结束（commit/rollback）自动释放。SQLite 没有 advisory lock，本地调试跳过。
+    """
+    if not _IS_POSTGRES:
+        return
+    session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                    {"k": f"guest_key|{guest_key}"})
+
+
 def get_or_create_guest(guest_key, ip):
     """按浏览器标识找游客账户；没有就建。
 
     IP 只是辅助防刷：同一 IP 下所有游客的总用量达到 GUEST_IP_QUOTA 后，
     新的浏览器标识也不再发放配额（清缓存重刷会被拦住）。
+
+    「查+建」必须串行：原来先 SELECT 再 INSERT 中间没有互斥，同一浏览器的并发请求
+    （一次页面加载通常 2~3 个）会各建一行影子游客，免费额度被翻倍使用。生产实测 46 个
+    guest_key 重复、共 96 行。现在用事务级 advisory lock 串行化，拿锁后再查一次，
+    仍不存在才插入；users 上的部分唯一索引（db.ensure_guest_unique_index）是第二道保险。
     """
     guest_key = (guest_key or "").strip()
     if not guest_key:
         raise ServiceError("缺少游客标识", status_code=400)
     session = db.get_session()
     try:
-        user = session.query(db.User).filter(db.User.guest_key == guest_key,
-                                             db.User.is_guest == True).first()
+        user = _find_guest(session, guest_key)
+        if user:
+            return user.id
+        # 快路径没命中才去抢锁：已存在的游客（绝大多数请求）不用排队
+        _lock_guest_key(session, guest_key)
+        # 拿到锁再查一次：可能刚被前一个并发请求建好了
+        user = _find_guest(session, guest_key)
         if user:
             return user.id
         if ip:
@@ -1038,7 +1181,14 @@ def get_or_create_guest(guest_key, ip):
                        guest_key=guest_key, ip=ip or "", is_guest=True,
                        quota_total=GUEST_QUOTA, quota_used=0, free_quota=0)
         session.add(user)
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError:
+            # 唯一索引兜底（别的进程绕过锁建好了同一 key）：回滚后取已存在的行
+            session.rollback()
+            user = _find_guest(session, guest_key)
+            if not user:
+                raise
         return user.id
     finally:
         session.close()

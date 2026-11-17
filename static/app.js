@@ -22,6 +22,7 @@ let lastTasks = [];            // 最近一次任务列表
 let rechargeNudged = false;    // 确认弹窗里被提示过「余额不足」→ 顶栏充值入口开始显示
 let pageViewTracked = false;   // page_view 每次页面加载只报一次（刷新算一次）
 let guestLoginPrompted = false; // 游客额度用尽：同一会话只自动弹一次登录
+let guestTipShown = false;     // 游客「任务只保存在本浏览器」提示每次页面加载只出一次
 let inlineTipTimer = null;     // 页面内提示条的自动消失定时器
 let confirmingTaskId = null;   // 当前待确认的付费视频任务
 let expandedPreview = {};      // taskId -> 预览内容
@@ -86,12 +87,29 @@ function calcAmount(durationSeconds) {
 
 /* ---------- API 封装 ---------- */
 const GUEST_KEY = 'vn_guest_key';
+
+function readCookie(name) {
+  try {
+    const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
+    return m ? decodeURIComponent(m[1]) : '';
+  } catch (e) { return ''; }   // cookie 被别的程序写坏时不要让所有 API 挂掉
+}
+
+/* 游客身份写入 localStorage + cookie 两处：部分内置浏览器会清 localStorage 却保留
+   cookie，只存一处的话换个浏览器壳回来就是新游客，体验任务全丢。cookie 只放游客
+   key，登录态仍然只走 localStorage + Authorization，绝不放 token。 */
 function getGuestKey() {
-  let k = localStorage.getItem(GUEST_KEY);
+  let k = '';
+  try { k = localStorage.getItem(GUEST_KEY) || ''; } catch (e) { /* 隐私模式可能禁用 */ }
+  if (!k) k = readCookie(GUEST_KEY);
   if (!k) {
     k = (crypto.randomUUID ? crypto.randomUUID()
        : 'g-' + Date.now() + '-' + Math.random().toString(36).slice(2));
-    localStorage.setItem(GUEST_KEY, k);
+  }
+  try { localStorage.setItem(GUEST_KEY, k); } catch (e) { /* 忽略，cookie 仍可用 */ }
+  // 两边值不一致时才写，避免每 5 秒轮询都刷一次 cookie；有效期 1 年。
+  if (readCookie(GUEST_KEY) !== k) {
+    document.cookie = `${GUEST_KEY}=${encodeURIComponent(k)}; path=/; Max-Age=31536000; SameSite=Lax`;
   }
   return k;
 }
@@ -130,6 +148,10 @@ async function login() {
     localStorage.setItem(CAN_RECHARGE_KEY, canRecharge ? '1' : '0');
     closeModal('login-view');
     enterMain();
+    // 登录时后端会把这个浏览器的体验任务合并到账号上。只有真的合并了才提示；
+    // 老后端响应里没有 merged_tasks，按 0 处理，不报错也不提示。
+    const merged = r.merged_tasks || 0;
+    if (merged > 0) showInlineTip(`已合并 ${merged} 条体验任务`, 3000);
   } catch (e) {
     setLoginMsg(e.message);
   }
@@ -205,12 +227,24 @@ async function refreshQuota() {
     const q = await api('/me');
     if (!q) return;
     freeQuota = q.free_quota || 0;
+    updateGuestTip(!!q.is_guest);
     if (q.is_guest) {
       $('topbar-phone').textContent = `体验账户 · 剩 ${q.remaining}/${q.total} 次`;
     } else if ((q.free_quota || 0) > 0) {
       $('topbar-phone').textContent = `${phone.slice(0, 3)}****${phone.slice(-4)} · 免费 ${q.free_quota} 次`;
     }
   } catch (e) { /* 静默 */ }
+}
+
+/* 游客提示：任务只保存在当前浏览器，换浏览器/清缓存会看不到；登录可合并找回。
+   同一页面加载只显示一次，登录后隐藏。不用弹窗，不挡「开始转换」。 */
+function updateGuestTip(isGuest) {
+  const el = $('guest-tip');
+  if (!el) return;
+  if (!isGuest) { el.classList.add('hidden'); return; }
+  if (guestTipShown) return;   // 本次页面加载已经提示过（或用户手动关掉了）
+  guestTipShown = true;
+  el.classList.remove('hidden');
 }
 
 /* ---------- 标签（pills + 管理）---------- */
@@ -1016,14 +1050,15 @@ async function resumePendingOrder() {
 }
 
 /* ---------- 弹窗 ---------- */
-/* 页面内提示条：同一件事已经弹过一次窗，就只在页面上提醒，不再反复打断 */
-function showInlineTip(text) {
+/* 页面内提示条：同一件事已经弹过一次窗，就只在页面上提醒，不再反复打断。
+   ms 可指定停留时长（登录合并反馈用 3 秒），默认沿用 8 秒。 */
+function showInlineTip(text, ms = 8000) {
   const el = $('inline-tip');
   if (!el) return;
   el.textContent = text;
   el.classList.remove('hidden');
   if (inlineTipTimer) clearTimeout(inlineTipTimer);
-  inlineTipTimer = setTimeout(() => el.classList.add('hidden'), 8000);
+  inlineTipTimer = setTimeout(() => el.classList.add('hidden'), ms);
 }
 
 function openModal(id) { $(id).classList.add('show'); }
@@ -1076,6 +1111,12 @@ document.addEventListener('DOMContentLoaded', () => {
   $('login-btn').addEventListener('click', login);
   $('send-code-btn').addEventListener('click', sendCode);
   $('logout-btn').addEventListener('click', () => doLogout(true));
+  // 手动关掉游客提示也算「本次已提示」，后续轮询不再弹回来
+  const guestTipClose = $('guest-tip-close');
+  if (guestTipClose) guestTipClose.addEventListener('click', () => {
+    guestTipShown = true;
+    $('guest-tip').classList.add('hidden');
+  });
   $('bili-cookie-btn').addEventListener('click', () => {
     // 体验账户用的是共享 cookie，不能扫码覆盖；引导先登录
     if (!token) { openModal('login-view'); return; }

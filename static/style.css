@@ -326,6 +326,21 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
   font-size: 13px; line-height: 1.5;
 }
 
+/* 游客提示：任务只保存在当前浏览器。弱化成小字条，别和「开始转换」抢注意力 */
+.guest-tip {
+  display: flex; align-items: center; gap: 8px;
+  margin-bottom: 12px; padding: 8px 12px; border-radius: 8px;
+  background: #F9FAFB; border: 1px solid var(--border);
+  font-size: 12px; line-height: 1.5; color: var(--text-3);
+}
+.guest-tip-text { flex: 1; min-width: 0; }
+.guest-tip-close {
+  width: 22px; height: 22px; border: none; border-radius: 6px; background: transparent;
+  color: var(--text-4); font-size: 12px; line-height: 1; cursor: pointer; font-family: inherit;
+  flex-shrink: 0;
+}
+.guest-tip-close:hover { background: var(--gray-bg); color: var(--text-2); }
+
 /* 输出标签 pills */
 .tag-list { display: flex; gap: 10px; flex-wrap: wrap; }
 /* 标签是可选项：说明文字弱化，别在首屏跟「开始转换」抢注意力 */

@@ -170,6 +170,7 @@ def init_db():
     # create_all 已经按最新模型建好表，不需要补列（原来硬跑会直接抛语法错误）。
     if engine.dialect.name != "postgresql":
         ensure_dedup_index()
+        ensure_guest_unique_index()
         return
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS platform VARCHAR(20) DEFAULT 'bilibili'"))
@@ -202,6 +203,7 @@ def init_db():
         conn.execute(text("ALTER TABLE sms_codes ADD COLUMN IF NOT EXISTS delivery_checked BOOLEAN DEFAULT FALSE"))
 
     ensure_dedup_index()
+    ensure_guest_unique_index()
 
 
 def ensure_dedup_index():
@@ -220,6 +222,27 @@ def ensure_dedup_index():
         return True
     except Exception as e:
         print(f"[db] 建唯一索引 uniq_task_running 失败（不影响启动）：{e}", flush=True)
+        return False
+
+
+def ensure_guest_unique_index():
+    """同一个 guest_key 只允许一行游客账户（部分唯一索引）。
+
+    service.get_or_create_guest 已用 advisory lock 串行化「查 + 建」，这里是第二道保险：
+    万一有代码绕过那把锁直接插游客行，数据库这一层也会拦住，不至于再出现免费额度翻倍。
+    存量库里已经有重复（生产 46 个 key 重复、共 96 行）时建索引会失败——绝不能因此让
+    应用启动失败，只打警告；跑完 scripts/dev/repair_guest_duplicates.py --apply 后
+    重启（或脚本里再建一次）就会成功。
+    """
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_guest_key "
+                "ON users (guest_key) "
+                "WHERE is_guest AND guest_key IS NOT NULL"))
+        return True
+    except Exception as e:
+        print(f"[db] 建唯一索引 uq_users_guest_key 失败（不影响启动，先跑清理脚本）：{e}", flush=True)
         return False
 
 
