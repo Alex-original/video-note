@@ -792,6 +792,18 @@ function detectCompletedTasks(prevTasks, nextTasks) {
   });
 }
 
+/* 上一轮 → 这一轮是否有任务状态变化（running→completed、waiting_confirm→completed 都算）。
+   体验次数/免费次数是任务完成时才落库的，状态一变就得回头拉一次 /me，
+   否则顶栏会停在旧数字（游客用掉 1 次后仍显示「剩 1/1 次」）。首次加载不算变化。 */
+function taskStatusChanged(prevTasks, nextTasks) {
+  if (!prevTasks || !prevTasks.length) return false;
+  const prevStatus = new Map(prevTasks.map(t => [String(t.id), t.status]));
+  return (nextTasks || []).some(t => {
+    const before = prevStatus.get(String(t.id));
+    return before !== undefined && before !== t.status;
+  });
+}
+
 async function refreshTasks() {
   try {
     const r = await api('/tasks');
@@ -799,10 +811,13 @@ async function refreshTasks() {
     $('topbar-balance').textContent = balance.toFixed(2);
     $('balance-amt').textContent = fmtMoney(balance);
     const nextTasks = r.tasks || [];
+    const statusChanged = taskStatusChanged(lastTasks, nextTasks);
     detectCompletedTasks(lastTasks, nextTasks);   // 必须在 renderTasks 更新 lastTasks 之前比
     if (!tasksEqual(nextTasks, lastTasks)) {
       renderTasks(nextTasks);
     }
+    // 状态刚变：额度可能刚落库，顺手刷顶栏。不 await，/me 慢也不能拖住任务渲染。
+    if (statusChanged) refreshQuota().catch(() => {});
     updateRechargeVisibility();          // 余额和任务都刷新了，充值入口是否出现跟着变
     if (parsedVideo) updateEstimate();   // 充值后余额变了，确认弹窗里的费用提示要跟着更新
     checkConfirmTasks(nextTasks);
