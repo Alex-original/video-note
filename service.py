@@ -28,8 +28,8 @@ UNIT_SECONDS = 900  # 15 分钟
 SESSION_TTL_SECONDS = 7 * 24 * 3600  # 会话 7 天
 INITIAL_BALANCE = 0.0  # 登录不再送钱；改为送 1 次免费转换（见 LOGIN_FREE_QUOTA）
 # ---- 体验账户 ----
-GUEST_QUOTA = 2              # 每个游客总共 2 次（一次性，不重置）
-GUEST_IP_QUOTA = 6           # 同一 IP 下所有游客的总用量上限（≈3 个浏览器）
+GUEST_QUOTA = 1              # 每个游客总共 1 次（一次性，不重置）
+GUEST_IP_QUOTA = 6           # 同一 IP 下所有游客的总用量上限（≈6 个浏览器）
 GUEST_MAX_DURATION = 2 * 3600  # 体验模式单次最长 2 小时
 LOGIN_FREE_QUOTA = 1         # 登录后赠送 1 次免费转换
 STALE_SECONDS = 600  # running 超时判定为 interrupted

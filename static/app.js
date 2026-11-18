@@ -1181,7 +1181,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('phone-input').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
   $('url-input').addEventListener('keydown', e => { if (e.key === 'Enter') startConvert(); });
 
-  // 不论是否登录都直接进主界面：未登录 = 体验账户（2 次）
+  // 不论是否登录都直接进主界面：未登录 = 体验账户（1 次）
   enterMain();
 
   // 点头像：游客打开登录弹窗；已登录保持原行为
