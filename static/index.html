@@ -34,6 +34,7 @@
           <button id="send-code-btn" class="btn btn-ghost" type="button" style="white-space:nowrap; flex-shrink:0;">发送验证码</button>
         </div>
       </div>
+      <div class="login-hint">验证码可能延迟，请稍后重试</div>
       <div id="login-msg" class="form-msg"></div>
       <button id="login-btn" class="btn btn-primary btn-lg">登录</button>
       <div class="terms">登录即代表同意 <a href="#" id="terms-link">《用户协议》</a> 与 <a href="#" id="privacy-link">《隐私政策》</a></div>
@@ -55,7 +56,8 @@
       </div>
     </div>
     <div class="actions">
-      <button id="bili-cookie-btn" class="cookie-btn" title="B站账号登录状态">
+      <!-- 游客用共享 cookie，这个入口只对登录用户有意义：默认隐藏，JS 按登录态显示 -->
+      <button id="bili-cookie-btn" class="cookie-btn hidden" title="B站账号登录状态">
         <span class="cookie-dot" id="bili-cookie-dot"></span>
         <span id="bili-cookie-text">B站</span>
       </button>
@@ -76,6 +78,8 @@
              placeholder="粘贴 B 站视频链接，例如 https://www.bilibili.com/video/BV1xx411c7mD" />
       <button id="start-btn" class="convert-btn">开始转换</button>
     </div>
+    <!-- 价格小字：让用户在点转换之前就知道怎么计费、首次免费 -->
+    <div class="hero-price">0.6 元/15 分钟 · 首次免费</div>
   </div>
 
   <!-- 输出标签 -->
@@ -131,7 +135,7 @@
     </div>
     <!-- 抖音没有分P概念，这几块会被 JS 隐藏，换成下面那行单视频信息 -->
     <div class="sec-head" id="ep-sec-head" style="margin:0">
-      <span class="title">选择要转换的分 P</span>
+      <span class="title">选择要转换的选集</span>
       <span id="selected-count" style="font-size:12px;color:var(--text-3);"></span>
     </div>
     <div id="ep-list" class="ep-list"></div>
@@ -144,6 +148,8 @@
     </div>
     <div id="reuse-hint" class="warn hidden"></div>
     <div id="balance-warn" class="warn">余额充足，本次转换将从余额中扣除，失败/取消不扣费。</div>
+    <!-- 能力边界提前说清楚：不要等用户等了半分钟、弹了「付费/充电视频」提示才知道 -->
+    <div class="fineprint">付费/充电视频只能转换试看片段，笔记可能不完整；转换失败或取消不扣费。</div>
     <div class="modal-actions">
       <button id="confirm-recharge-btn" class="btn btn-ghost hidden">去充值</button>
       <button class="btn btn-ghost" data-close="confirm-modal">取消</button>

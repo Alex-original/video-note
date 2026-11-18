@@ -93,6 +93,8 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 .login-form { display: flex; flex-direction: column; gap: 16px; padding: 20px; }
 .form-msg { font-size: 13px; color: var(--text-3); min-height: 18px; }
 .terms { text-align: center; font-size: 12px; color: var(--text-4); }
+/* 验证码延迟提示：真实存在的情况，先讲清楚，别让用户以为点坏了 */
+.login-hint { font-size: 12px; color: var(--text-4); line-height: 1.5; margin-top: -8px; }
 
 /* ============ 顶部栏 ============ */
 .topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
@@ -169,6 +171,8 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 .url-row input { flex: 1; min-width: 0; height: 40px; border: none; outline: none; padding: 0 12px; font-size: 14px; font-family: inherit; color: var(--text-1); background: transparent; }
 .url-row input::placeholder { color: var(--text-4); }
 .convert-btn { height: 40px; padding: 0 16px; border-radius: 8px; background: var(--primary); color: #fff; font-size: 14px; font-weight: 600; border: none; cursor: pointer; white-space: nowrap; font-family: inherit; }
+/* 价格小字：放在 hero 底部，弱化显示，不跟「开始转换」抢注意力 */
+.hero-price { font-size: 12px; line-height: 1.4; color: rgba(255, 255, 255, 0.82); letter-spacing: .2px; }
 
 /* ============ 区块 ============ */
 .section { margin-bottom: 16px; }
@@ -197,9 +201,12 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 .task-meta { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-4); flex-wrap: wrap; }
 .task-meta .cost { font-weight: 600; color: var(--text-2); }
 .progress { height: 6px; border-radius: 3px; background: var(--gray-bg); overflow: hidden; }
-.progress > i { display: block; height: 100%; border-radius: 3px; background: var(--amber); }
-.task-actions { display: flex; gap: 8px; }
-.task-actions .btn { flex: 1; }
+/* 轮询每 5 秒刷一次宽度，加个过渡，进度往前走时不会一跳一跳 */
+.progress > i { display: block; height: 100%; border-radius: 3px; background: var(--amber); transition: width .5s ease; }
+.progress-label { font-size: 11px; line-height: 1.4; color: var(--text-3); margin-top: -4px; }
+/* 操作区按钮多（预览/复制/下载/删除），窄屏允许换行，别把字挤扁 */
+.task-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.task-actions .btn { flex: 1 1 88px; }
 .reason { display: flex; gap: 8px; padding: 8px 10px; border-radius: 6px; background: var(--red-soft); font-size: 12px; color: #991B1B; line-height: 1.5; }
 .empty { text-align: center; padding: 40px 16px; color: var(--text-4); font-size: 14px; }
 
@@ -243,6 +250,8 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 .warn.reuse-warn { background: #FEF2F2; border-color: #FCA5A5; color: #991B1B; margin-bottom: 8px; }
 /* 余额不足：改成红字提示，和「余额充足」的黄色提示区分开 */
 .warn.insufficient { background: var(--red-soft); border-color: #FCA5A5; color: #991B1B; }
+/* 确认弹窗底部固定小字（付费/充电视频的能力边界） */
+.fineprint { font-size: 11px; line-height: 1.6; color: var(--text-4); }
 
 .modal-actions { display: flex; gap: 12px; }
 .modal-actions .btn { flex: 1; height: 48px; font-size: 14px; }
@@ -319,11 +328,12 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 }
 .test-notice b { font-weight: 700; }
 
-/* 页面内提示条：同一件事已经弹过窗，就只在页面上提示（不再反复打断） */
+/* 页面内提示条：同一件事已经弹过窗，就只在页面上提示（不再反复打断）。
+   点一下可以关掉（任务完成提醒要靠用户手动收起）。 */
 .inline-tip {
   margin-bottom: 12px; padding: 10px 14px; border-radius: 10px;
   background: #EFF6FF; border: 1px solid #BFDBFE; color: #1E40AF;
-  font-size: 13px; line-height: 1.5;
+  font-size: 13px; line-height: 1.5; cursor: pointer;
 }
 
 /* 游客提示：任务只保存在当前浏览器。弱化成小字条，别和「开始转换」抢注意力 */
@@ -419,3 +429,16 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 /* mermaid 图表 */
 .mermaid-diagram { margin: 12px 0; padding: 12px; background: #fff; border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; text-align: center; }
 .mermaid-diagram svg { max-width: 100%; height: auto; }
+
+/* ============ 手机端笔记表格 ============ */
+/* 笔记里的表格列多、字长，窄屏用表格布局会被挤成一列一个字的竖条。
+   改成块级滚动容器：内容保持原宽度，横向划着看。桌面端不受影响。 */
+@media (max-width: 640px) {
+  .preview-box table {
+    display: block; max-width: 100%; overflow-x: auto;
+    -webkit-overflow-scrolling: touch; white-space: nowrap;
+  }
+  /* 任务卡四个操作按钮在窄屏会换行；「删除」单独掉到第二行时别铺满整行，
+     既不好看也容易误触。桌面端仍保持等宽。 */
+  .task-actions .btn[data-delete] { flex: 0 0 auto; padding: 0 20px; }
+}

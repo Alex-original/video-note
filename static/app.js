@@ -31,6 +31,12 @@ let biliQrKey = '';            // 当前二维码 key
 let biliQrUrl = '';            // 二维码内容 URL（用于移动端调起 App）
 let biliContinuePending = false; // 从转换检测进入登录弹窗时的"继续转换"标记
 let biliStatus = null;         // 缓存的 B站 登录态 {logged_in, uname, source}
+let guestRemaining = null;     // 游客剩余体验次数（/api/me 的 remaining；null=未知，不拦流程）
+let expandedMarkdown = {};     // taskId -> 笔记 markdown 原文（「复制全文」用，避免重复请求）
+let completedNoticeActive = false;  // 标题栏是否正在显示「笔记好了」提醒
+const PAGE_TITLE = document.title || '视频转笔记';
+// 终态任务：这些状态不会再变化，可以删除（进行中的要先停止）
+const TERMINAL_STATUSES = ['completed', 'cancelled', 'failed', 'interrupted'];
 
 const STATUS = {
   running: { label: '转换中', color: '#D97706', bg: '#FEF3C7' },
@@ -66,7 +72,9 @@ function tasksEqual(a, b) {
   for (let i = 0; i < a.length; i++) {
     const x = a[i], y = b[i];
     if (x.id !== y.id || x.status !== y.status || x.message !== y.message ||
-        x.cost !== y.cost || x.has_file !== y.has_file || x.updated_at !== y.updated_at) return false;
+        x.cost !== y.cost || x.has_file !== y.has_file || x.updated_at !== y.updated_at ||
+        // 进度变了也要重渲染，否则进度条要等到下一次 updated_at 变化才动
+        (Number(x.progress) || 0) !== (Number(y.progress) || 0)) return false;
   }
   return true;
 }
@@ -84,6 +92,8 @@ function calcAmount(durationSeconds) {
   if (durationSeconds <= 0) return 0.6;
   return Math.ceil(durationSeconds / 900) * 0.6;
 }
+
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
 /* ---------- API 封装 ---------- */
 const GUEST_KEY = 'vn_guest_key';
@@ -227,6 +237,11 @@ async function refreshQuota() {
     const q = await api('/me');
     if (!q) return;
     freeQuota = q.free_quota || 0;
+    // 游客剩余次数：老后端/异常响应里没有 remaining 时就记 null（未知），
+    // 不能当成 0 去拦用户——那样谁都点不了「开始转换」。
+    guestRemaining = q.is_guest
+      ? (typeof q.remaining === 'number' ? q.remaining : null)
+      : null;
     updateGuestTip(!!q.is_guest);
     if (q.is_guest) {
       $('topbar-phone').textContent = `体验账户 · 剩 ${q.remaining}/${q.total} 次`;
@@ -368,6 +383,20 @@ async function startConvert() {
   const url = $('url-input').value.trim();
   if (!url) { alert('请先粘贴视频链接'); return; }
   trackEvent('submit_click');   // 通过前端校验才记：用来区分「没点」和「点了没解析成功」
+
+  // P0-2：体验账户先查额度。0 次时直接引导登录，不再走一遍解析 + 确认弹窗，
+  // 免得用户白等解析、选完选集，点「确认转换」才被告知要登录。
+  // guestRemaining 为 null（老后端没返回该字段 / 查询失败）时照旧走原流程。
+  if (!token) {
+    await refreshQuota();
+    if (guestRemaining !== null && guestRemaining <= 0) {
+      guestLoginPrompted = true;
+      setLoginMsg('体验次数已用完，登录再送 1 次');
+      openModal('login-view');
+      return;
+    }
+  }
+
   try {
     parsedVideo = await api('/convert/parse', { method: 'POST', body: JSON.stringify({ url }) });
     trackEvent('parse_success');  // 解析成功才记：解析失败时这行不会执行
@@ -420,36 +449,60 @@ function updateEstimate() {
   const hit = samePages.some(h => h.preset === currentPreset);
   const otherPresets = [...new Set(samePages.map(h => h.preset).filter(n => n && n !== currentPreset))];
   const amount = hit ? 0 : calcAmount(dur);
+  // 体验账户按次数、登录用户体验期先扣免费次数：这两种情况余额根本不动，
+  // 不能拿「余额 − 费用」去算，否则会显示 −¥0.60 / ¥-0.60 这种假账。
+  const isGuest = !token;
+  const useFree = !isGuest && freeQuota > 0;
 
   $('selected-count').textContent = `已选 ${sel.length} / ${parsedVideo.pages.length}`;
   $('est-balance').textContent = fmtMoney(balance);
-  $('est-amount').textContent = (hit ? '' : '−') + fmtMoney(amount);
-  $('est-after').textContent = fmtMoney(balance - amount);
+  if (isGuest) {
+    $('est-amount').textContent = hit ? '已转过，直接复用（不消耗体验额度）' : '1 次体验额度（免费）';
+    $('est-after').textContent = fmtMoney(balance);
+  } else if (useFree) {
+    $('est-amount').textContent = hit ? '已转过，直接复用（不扣免费额度）' : '1 次免费额度（不扣余额）';
+    $('est-after').textContent = fmtMoney(balance);
+  } else {
+    $('est-amount').textContent = (hit ? '' : '−') + fmtMoney(amount);
+    $('est-after').textContent = fmtMoney(balance - amount);
+  }
 
   const otherPages = hist.some(h => h.page_key && h.page_key !== key &&
     h.page_key.split(',').some(p => selectedPages.has(Number(p))));
   const el = $('reuse-hint');
   if (hit) {
     el.className = 'warn reuse-ok';
-    el.textContent = `这个分P已经用「${currentPreset}」转过，直接复用已有笔记，本次不再扣费。`;
+    el.textContent = `这个选集已经用「${currentPreset}」转过，直接复用已有笔记，本次不再扣费。`;
   } else if (otherPresets.length) {
     el.className = 'warn reuse-warn';
-    el.textContent = `该分P已经用「${otherPresets.join('」「')}」转过。换个标签＝重新生成一份新笔记，` +
+    el.textContent = `该选集已经用「${otherPresets.join('」「')}」转过。换个标签＝重新生成一份新笔记，` +
       `不是复用，本次要按 ¥${amount.toFixed(2)} 重新计费。`;
   } else if (otherPages) {
     el.className = 'warn reuse-warn';
-    el.textContent = `这个视频的部分分P已经转过，但本次选的分P组合是新的，会重新计费 ¥${amount.toFixed(2)}。`;
+    el.textContent = `这个视频的部分选集已经转过，但本次选的选集组合是新的，会重新计费 ¥${amount.toFixed(2)}。`;
   } else {
     el.className = 'warn hidden';
     el.textContent = '';
   }
 
   // 余额不足本次费用：除了提示，在弹窗里给一个「去充值」出口。
-  // 游客不能充值，只对登录用户判断；有免费次数的用户后端本次不扣余额，不算余额不足。
-  const notEnough = !!token && !freeQuota && amount > balance;
-  $('balance-warn').textContent = notEnough
-    ? `余额不足：本次需 ${fmtMoney(amount)}，当前余额 ${fmtMoney(balance)}，充值后可继续转换。`
-    : '余额充足，本次转换将从余额中扣除，失败/取消不扣费。';
+  // 游客不能充值；有体验/免费次数的用户后端本次不扣余额，都不算余额不足。
+  const notEnough = !isGuest && !useFree && amount > balance;
+  let warnText;
+  if (isGuest) {
+    warnText = hit
+      ? '这条视频（这组选集 + 当前标签）已经转过，直接复用已有笔记，不消耗体验额度。'
+      : '本次使用 1 次体验额度（免费）：体验额度用完前不扣费，用完登录再送 1 次。';
+  } else if (useFree) {
+    warnText = hit
+      ? '已复用之前转过的笔记，不扣免费次数，也不扣余额。'
+      : '本次使用 1 次免费额度（不扣余额），失败/取消不扣费。';
+  } else if (notEnough) {
+    warnText = `余额不足：本次需 ${fmtMoney(amount)}，当前余额 ${fmtMoney(balance)}，充值后可继续转换。`;
+  } else {
+    warnText = '余额充足，本次转换将从余额中扣除，失败/取消不扣费。';
+  }
+  $('balance-warn').textContent = warnText;
   $('balance-warn').classList.toggle('insufficient', notEnough);
   $('confirm-recharge-btn').classList.toggle('hidden', !notEnough);
   if (notEnough) {
@@ -459,7 +512,7 @@ function updateEstimate() {
 }
 
 async function confirmConvert() {
-  if (!parsedVideo || selectedPages.size === 0) { alert('请至少选择一个分P'); return; }
+  if (!parsedVideo || selectedPages.size === 0) { alert('请至少选择一个选集'); return; }
   // B站 才检查 B站 cookie（明确失效才提示登录，超时/检查失败不拦截）。
   // 抖音的凭证是另一套，不该被 B站 cookie 失效挡住。
   if (parsedVideo.platform !== 'douyin') {
@@ -505,8 +558,44 @@ async function doStartConvert() {
 }
 
 async function stopTask(id) {
-  try { await api('/task/' + id + '/stop', { method: 'POST' }); refreshTasks(); }
-  catch (e) { alert(e.message); }
+  const t = lastTasks.find(x => x.id == id);
+  const wasPending = !!t && t.status === 'waiting_confirm';
+  try { await api('/task/' + id + '/stop', { method: 'POST' }); }
+  catch (e) { alert(e.message); return; }
+  // 待确认任务被取消＝用户放弃这次转换，不该以「已停止」赖在列表里删不掉。
+  if (wasPending) await deleteTaskAfterStop(id);
+  refreshTasks();
+}
+
+/* 停止信号是异步落库的（worker 下一轮循环才把状态写成 cancelled），紧接着
+   DELETE 可能撞 409「任务还在进行中」。这种情况短重试几次；接口不存在（老后端
+   404/405）或最终仍失败就静默保留任务——列表里终态任务还有删除按钮兜底。 */
+async function deleteTaskAfterStop(id) {
+  for (let i = 0; i < 5; i++) {
+    try {
+      await api('/task/' + id, { method: 'DELETE' });
+      delete expandedPreview[id];
+      delete expandedMarkdown[id];
+      return;
+    } catch (e) {
+      if (!/进行中/.test(e.message || '') || i === 4) return;
+      await sleep(500);
+    }
+  }
+}
+
+/* 任务卡上的「删除」：只对终态任务出现。失败要 alert，否则用户以为删掉了，
+   下次刷新又冒出来。 */
+async function deleteTask(id) {
+  if (!confirm('删除这条任务记录？删除后无法恢复。')) return;
+  try {
+    await api('/task/' + id, { method: 'DELETE' });
+    delete expandedPreview[id];
+    delete expandedMarkdown[id];
+    refreshTasks();
+  } catch (e) {
+    alert('删除失败：' + (e.message || '请稍后重试'));
+  }
 }
 
 // marked 默认放行原始 HTML。笔记正文来自「视频标题 + 模型输出」，标题不可信，
@@ -627,24 +716,96 @@ async function togglePreview(id) {
       tmp.innerHTML = marked.parse(r.content || '');
       await inlineImagesInDom(tmp, id, false);   // 预览用 blob URL（图片在 /data，直接访问会 404）
       expandedPreview[id] = tmp.innerHTML;
+      expandedMarkdown[id] = r.content || '';    // 顺手缓存原文，「复制全文」不用再请求
     } catch (e) { alert(e.message); return; }
   }
   renderTasks(lastTasks);
 }
 
+/* 复制纯文本：优先 Clipboard API（https / localhost 可用），
+   非安全上下文或权限被拒时降级到 execCommand，覆盖内网 http 和旧版内置浏览器。 */
+async function copyToClipboard(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) { /* 落到下面的兜底 */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-1000px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch (e) { return false; }
+}
+
+/* 复制全文：复制的是 markdown 原文（/preview 返回的 content），不是渲染后的 HTML。 */
+async function copyTaskMarkdown(id, btn) {
+  try {
+    let text = expandedMarkdown[id];
+    if (!text) {
+      const r = await api('/task/' + id + '/preview');
+      text = r.content || '';
+      expandedMarkdown[id] = text;
+    }
+    if (!text) throw new Error('笔记内容为空');
+    const ok = await copyToClipboard(text);
+    if (!ok) throw new Error('浏览器不支持自动复制，请在预览里手动选择文本');
+    if (btn) {
+      btn.textContent = '已复制';
+      setTimeout(() => { btn.textContent = '复制全文'; }, 2000);
+    }
+  } catch (e) { alert(e.message); }
+}
+
 /* ---------- 任务列表 ---------- */
+/* 完成提醒：标题栏先变（用户切到别的标签页也能看见），页内再给一条可点掉的提示。 */
+function notifyTaskCompleted(t) {
+  completedNoticeActive = true;
+  document.title = '✅ 笔记好了 · 视频转笔记';
+  showInlineTip(`✅ 笔记好了：${t.title || '你的视频'}（点这条提示可关闭）`, 0);
+}
+
+function restorePageTitle() {
+  if (!completedNoticeActive) return;
+  completedNoticeActive = false;
+  document.title = PAGE_TITLE;
+}
+
+/* 只认「上一轮 running → 这一轮 completed」这一种变化：
+   首次加载（prev 为空）和历史任务（本来就是 completed）都不提醒。 */
+function detectCompletedTasks(prevTasks, nextTasks) {
+  if (!prevTasks || !prevTasks.length) return;
+  const prevStatus = new Map(prevTasks.map(t => [String(t.id), t.status]));
+  nextTasks.forEach(t => {
+    if (t.status === 'completed' && prevStatus.get(String(t.id)) === 'running') {
+      notifyTaskCompleted(t);
+    }
+  });
+}
+
 async function refreshTasks() {
   try {
     const r = await api('/tasks');
-    balance = r.balance;
+    balance = Number(r.balance) || 0;
     $('topbar-balance').textContent = balance.toFixed(2);
     $('balance-amt').textContent = fmtMoney(balance);
-    if (!tasksEqual(r.tasks || [], lastTasks)) {
-      renderTasks(r.tasks || []);
+    const nextTasks = r.tasks || [];
+    detectCompletedTasks(lastTasks, nextTasks);   // 必须在 renderTasks 更新 lastTasks 之前比
+    if (!tasksEqual(nextTasks, lastTasks)) {
+      renderTasks(nextTasks);
     }
     updateRechargeVisibility();          // 余额和任务都刷新了，充值入口是否出现跟着变
     if (parsedVideo) updateEstimate();   // 充值后余额变了，确认弹窗里的费用提示要跟着更新
-    checkConfirmTasks(r.tasks || []);
+    checkConfirmTasks(nextTasks);
   } catch (e) { /* 轮询静默失败 */ }
 }
 
@@ -686,7 +847,18 @@ async function cancelPaidVideo() {
   confirmingTaskId = null;
   closeModal('paid-video-modal');
   try { await api('/task/' + id + '/stop', { method: 'POST' }); } catch (e) {}
+  // 取消付费视频提示＝放弃这次转换：停止后顺手删掉，别留一条「已停止」在列表里
+  await deleteTaskAfterStop(id);
   refreshTasks();
+}
+
+/* 真实进度（0~1）→ 百分比整数。老后端没有该字段 / 值为空 / 非法时返回 null，
+   由调用方回退到原来的 60% 宽度，不能因此报错或闪成 0%。 */
+function progressPercent(t) {
+  if (!t || t.progress === undefined || t.progress === null || t.progress === '') return null;
+  const p = Number(t.progress);
+  if (!isFinite(p)) return null;
+  return Math.max(0, Math.min(100, Math.round(p * 100)));
 }
 
 function renderTasks(tasks) {
@@ -701,7 +873,14 @@ function renderTasks(tasks) {
     let body = `
       <div class="task-top">${badge}<span class="task-time">${fmtTime(t.created_at)}</span></div>
       <div class="task-title">${escapeHtml(t.title)}</div>`;
-    if (t.status === 'running' || t.status === 'interrupted') body += `<div class="progress"><i style="width:60%"></i></div>`;
+    if (t.status === 'running' || t.status === 'interrupted') {
+      const pct = progressPercent(t);
+      // 0% 时也留一条细线，否则进度条看起来像没渲染；没有 progress 字段沿用旧的 60%。
+      body += `<div class="progress"><i style="width:${pct === null ? 60 : Math.max(pct, 2)}%"></i></div>`;
+      if (t.status === 'running') {
+        body += `<div class="progress-label">${pct === null ? '转换中…' : '转换中 ' + pct + '%'}</div>`;
+      }
+    }
     if (meta.length) body += `<div class="task-meta">${meta.join(' · ')}</div>`;
     if (t.status === 'failed') body += `<div class="reason"><span>${escapeHtml(t.message)}</span></div>`;
     const actions = [];
@@ -715,7 +894,12 @@ function renderTasks(tasks) {
     }
     if (t.has_file) {
       actions.push(`<button class="btn btn-ghost btn-sm" data-preview="${t.id}">${t.id in expandedPreview ? '收起预览' : '预览'}</button>`);
+      actions.push(`<button class="btn btn-ghost btn-sm" data-copy="${t.id}">复制全文</button>`);
       actions.push(`<button class="btn btn-primary btn-sm" data-download="${t.id}">下载文档</button>`);
+    }
+    // 终态任务给删除入口：否则「已停止 / 失败」的记录会一直堆在列表里删不掉
+    if (TERMINAL_STATUSES.includes(t.status)) {
+      actions.push(`<button class="btn btn-ghost btn-sm" data-delete="${t.id}">删除</button>`);
     }
     if (actions.length) body += `<div class="task-actions">${actions.join('')}</div>`;
     if (t.id in expandedPreview) body += `<div class="preview-box markdown-body">${expandedPreview[t.id]}</div>`;
@@ -728,6 +912,8 @@ function renderTasks(tasks) {
     downloadTask(b.dataset.download, t ? t.title : '');
   }));
   list.querySelectorAll('[data-preview]').forEach(b => b.addEventListener('click', () => togglePreview(b.dataset.preview)));
+  list.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', () => copyTaskMarkdown(b.dataset.copy, b)));
+  list.querySelectorAll('[data-delete]').forEach(b => b.addEventListener('click', () => deleteTask(b.dataset.delete)));
   renderMermaidBlocks(list);
 }
 
@@ -778,6 +964,13 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeChartLightbox();
 });
 
+// 任务完成会改 document.title：切回标签页 / 窗口重新聚焦 / 点一下页面就恢复原标题
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) restorePageTitle();
+});
+window.addEventListener('focus', restorePageTitle);
+document.addEventListener('click', restorePageTitle, true);   // 捕获阶段：先恢复标题再执行按钮逻辑
+
 async function renderMermaidBlocks(container) {
   if (typeof mermaid === 'undefined') return;
   const codes = container.querySelectorAll('pre code.language-mermaid');
@@ -807,17 +1000,22 @@ async function loadBiliStatus() {
 }
 
 function updateBiliButton() {
-  const dot = $('bili-cookie-dot'), text = $('bili-cookie-text');
-  if (!dot) return;
+  const dot = $('bili-cookie-dot'), text = $('bili-cookie-text'), btn = $('bili-cookie-btn');
+  if (!dot || !btn) return;
+  // 游客用的是官方共享 cookie，这个状态和入口都没意义：不显示，避免一进首页就
+  // 看到一个「B站失效」的红点，误以为自己的账号出了问题。
+  btn.classList.toggle('hidden', !token);
+  if (!token) return;
+  const label = 'B站登录正常', labelBad = 'B站登录失效';
   if (biliStatus && biliStatus.logged_in) {
     dot.className = 'cookie-dot ok';
-    text.textContent = 'B站可用';
-    $('bili-cookie-btn').title = biliStatus.source === 'user'
+    text.textContent = label;
+    btn.title = biliStatus.source === 'user'
       ? ('已登录你的 B站：' + (biliStatus.uname || '')) : '官方共享账号可用';
   } else {
     dot.className = 'cookie-dot bad';
-    text.textContent = 'B站失效';
-    $('bili-cookie-btn').title = 'B站 cookie 已失效，点击登录';
+    text.textContent = labelBad;
+    btn.title = 'B站 cookie 已失效，点击登录';
   }
 }
 
@@ -1051,14 +1249,15 @@ async function resumePendingOrder() {
 
 /* ---------- 弹窗 ---------- */
 /* 页面内提示条：同一件事已经弹过一次窗，就只在页面上提醒，不再反复打断。
-   ms 可指定停留时长（登录合并反馈用 3 秒），默认沿用 8 秒。 */
+   ms 可指定停留时长（登录合并反馈用 3 秒），默认沿用 8 秒；ms=0 表示不自动消失，
+   留给用户点掉（任务完成提醒用，用户回来时提示还在）。 */
 function showInlineTip(text, ms = 8000) {
   const el = $('inline-tip');
   if (!el) return;
   el.textContent = text;
   el.classList.remove('hidden');
-  if (inlineTipTimer) clearTimeout(inlineTipTimer);
-  inlineTipTimer = setTimeout(() => el.classList.add('hidden'), ms);
+  if (inlineTipTimer) { clearTimeout(inlineTipTimer); inlineTipTimer = null; }
+  if (ms > 0) inlineTipTimer = setTimeout(() => el.classList.add('hidden'), ms);
 }
 
 function openModal(id) { $(id).classList.add('show'); }
@@ -1126,6 +1325,9 @@ document.addEventListener('DOMContentLoaded', () => {
   $('bili-clear-btn').addEventListener('click', clearBiliLogin);
   $('bili-open-app-btn').addEventListener('click', openBiliApp);
   $('bili-save-qr-btn').addEventListener('click', saveQr);
+  // 页面内提示条：点一下关掉（任务完成提醒是不自动消失的，靠这个收起）
+  const inlineTipEl = $('inline-tip');
+  if (inlineTipEl) inlineTipEl.addEventListener('click', () => inlineTipEl.classList.add('hidden'));
   $('start-btn').addEventListener('click', startConvert);
   $('confirm-convert-btn').addEventListener('click', confirmConvert);
   $('paid-video-confirm').addEventListener('click', confirmPaidVideo);

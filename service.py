@@ -12,6 +12,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+import requests
 from sqlalchemy import func, or_, text
 from sqlalchemy.exc import IntegrityError
 
@@ -33,6 +34,8 @@ GUEST_IP_QUOTA = 6           # 同一 IP 下所有游客的总用量上限（≈
 GUEST_MAX_DURATION = 2 * 3600  # 体验模式单次最长 2 小时
 LOGIN_FREE_QUOTA = 1         # 登录后赠送 1 次免费转换
 STALE_SECONDS = 600  # running 超时判定为 interrupted
+# 可以删除的任务状态：只有已经结束的任务才允许删除（running / waiting_confirm 先停止）
+TERMINAL_TASK_STATUSES = ("completed", "cancelled", "failed", "interrupted")
 # 充值白名单：存数据库 recharge_whitelist 表；环境变量仅作首次启动的种子（表为空时写入）
 RECHARGE_WHITELIST_ENV = [p.strip() for p in os.getenv("RECHARGE_WHITELIST", "").split(",") if p.strip()]
 
@@ -158,6 +161,19 @@ def _update_task(task_id, **kwargs):
             session.commit()
     finally:
         session.close()
+
+
+def _clamp_progress(value):
+    """把事件里的 pct 夹到 0~1；None / 非法值返回 None，表示「保持原值不动」。"""
+    if value is None:
+        return None
+    try:
+        pct = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(pct):
+        return None
+    return min(1.0, max(0.0, pct))
 
 
 def _count_running():
@@ -1265,6 +1281,59 @@ def guest_quota_info(user_id):
 
 
 # ---------- 转换 ----------
+# 解析失败的「人话」文案：技术细节只写日志，绝不进 ServiceError 的 message。
+PARSE_ERR_NO_LINK = "没找到视频链接：请粘贴 B 站或抖音的视频链接，或从 App 分享里复制的整段文字"
+PARSE_ERR_UNSUPPORTED = "暂时只支持 B 站和抖音的视频链接，换一个试试？"
+PARSE_ERR_NETWORK = "这个链接暂时打不开，可能是网络问题，请稍后再试"
+PARSE_ERR_UNKNOWN = "解析视频失败，请换一个视频链接试试"
+
+# 没找到链接 / 链接格式不对（requests 的 MissingSchema / InvalidURL 也落在这里）
+_PARSE_NO_LINK_KEYWORDS = (
+    "invalid url", "no scheme supplied", "missing schema", "invalid schema",
+    "no host supplied", "找不到", "没找到", "未能找到", "没能从这段文本里找到",
+)
+# 链接打开了、但解析不出 B站/抖音的视频 ID
+_PARSE_BV_KEYWORDS = ("bv 号", "bv号", "解析出 bv", "bvid")
+# 网络/请求类异常（requests 全家桶 + 常见底层错误）
+_PARSE_NETWORK_KEYWORDS = (
+    "httpsconnectionpool", "httpconnectionpool", "max retries", "connectionerror",
+    "connection aborted", "connection refused", "connection reset", "timeout",
+    "timed out", "network is unreachable", "name or service not known",
+    "temporary failure in name resolution", "proxyerror", "ssl",
+)
+_NETWORK_EXC_NAMES = frozenset({
+    "ConnectionError", "ConnectTimeout", "ReadTimeout", "Timeout",
+    "ConnectionResetError", "ConnectionAbortedError", "ConnectionRefusedError",
+    "gaierror", "SSLError", "ProxyError", "ChunkedEncodingError",
+})
+
+
+def _is_network_error(exc, text):
+    """异常类型优先，类型认不出来再退回关键字匹配。"""
+    if isinstance(exc, requests.exceptions.RequestException):
+        return True
+    if any(cls.__name__ in _NETWORK_EXC_NAMES for cls in type(exc).__mro__):
+        return True
+    return any(k in text for k in _PARSE_NETWORK_KEYWORDS)
+
+
+def _friendly_parse_error(exc):
+    """把解析阶段的内部异常翻译成用户能看懂的一句话。
+
+    判定顺序：没找到链接 → 不支持/解析不出 ID → 网络问题 → 未知兜底。
+    注意 requests 的 InvalidURL 同时是 RequestException，必须放在网络判断之前，
+    否则用户会看到「网络问题」而不是「没找到链接」。
+    """
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if any(k in text for k in _PARSE_NO_LINK_KEYWORDS):
+        return PARSE_ERR_NO_LINK
+    if any(k in text for k in _PARSE_BV_KEYWORDS):
+        return PARSE_ERR_UNSUPPORTED
+    if _is_network_error(exc, text):
+        return PARSE_ERR_NETWORK
+    return PARSE_ERR_UNKNOWN
+
+
 def parse_video(url):
     url = (url or "").strip()
     if not url:
@@ -1272,7 +1341,9 @@ def parse_video(url):
     try:
         info = vn.resolve_source(url)
     except Exception as e:
-        raise ServiceError(f"解析视频失败：{e}")
+        # 原始异常只进服务端日志，方便排查；用户只看人话文案。
+        print(f"[parse] url={url} error={type(e).__name__}: {e}", flush=True)
+        raise ServiceError(_friendly_parse_error(e)) from e
     return {
         "platform": info["platform"],
         "video_id": info["video_id"],
@@ -1482,15 +1553,22 @@ def _run_task(task_id, user_id, url, stop_event, page_numbers, merge_prompt, amo
     stage = "unknown"
     confirm_event = _register_confirm_event(task_id)
     cookie_file = get_effective_bili_cookie(user_id)  # 用户自己的 cookie > 共享 cookie
+    last_pct = None  # 最近一次有效进度；终态 cancelled/failed 保留它
+    prog = {}        # 本轮要写库的进度参数（没拿到 pct 时为空，不覆盖旧值）
     try:
         for ev in vn.run(url, user_dir, should_stop=stop_event.is_set,
                          page_numbers=page_numbers, merge_prompt=merge_prompt,
                          confirm_event=confirm_event, cookie_file=cookie_file):
             stage = ev.get("stage", stage)
+            pct = _clamp_progress(ev.get("pct"))
+            if pct is not None:
+                last_pct = pct
+            # 不是每个事件都带 pct，没带就不覆盖上一次的进度
+            prog = {"progress": last_pct} if last_pct is not None else {}
             if ev.get("title"):
                 _update_task(task_id, title=ev["title"])
             if ev.get("stage") == "confirm":
-                _update_task(task_id, status="waiting_confirm", message=ev["message"])
+                _update_task(task_id, status="waiting_confirm", message=ev["message"], **prog)
                 continue
             if ev.get("done"):
                 path = ev["path"]
@@ -1500,7 +1578,8 @@ def _run_task(task_id, user_id, url, stop_event, page_numbers, merge_prompt, amo
                              result_file=unique_path, cost=ev.get("cost", 0.0),
                              input_tokens=usage.get("input_tokens", 0),
                              output_tokens=usage.get("output_tokens", 0),
-                             asr_seconds=usage.get("asr_seconds", 0.0))
+                             asr_seconds=usage.get("asr_seconds", 0.0),
+                             progress=1.0)
                 # 成功才扣：游客扣次数、登录用户体验次数、其余走余额
                 if charge_mode == "guest":
                     _consume_guest_quota(user_id)
@@ -1511,11 +1590,12 @@ def _run_task(task_id, user_id, url, stop_event, page_numbers, merge_prompt, amo
                 # 服务端权威事件：仅该用户第一次有任务完成时记一条
                 record_first_complete(user_id, task_id)
                 return
-            _update_task(task_id, status="running", message=ev["message"])
+            _update_task(task_id, status="running", message=ev["message"], **prog)
     except vn.CancelledError:
-        _update_task(task_id, status="cancelled", message="已停止转换")
+        _update_task(task_id, status="cancelled", message="已停止转换", **prog)
     except Exception as e:
-        _update_task(task_id, status="failed", message=f"出错：{e}", fail_reason=stage)
+        print(f"[task {task_id}] 转换失败 stage={stage} error={type(e).__name__}: {e}", flush=True)
+        _update_task(task_id, status="failed", message=f"出错：{e}", fail_reason=stage, **prog)
 
 
 def stop_task(task_id, user_id):
@@ -1537,6 +1617,73 @@ def confirm_task(task_id, user_id):
     return {"ok": True}
 
 
+def _remove_task_result_file(user_id, result_file):
+    """尽力删除任务产物文件：只删该用户 data 目录内的文件，失败只打日志。
+
+    删库是主操作，文件清理是附属动作——文件被占用/权限不足都不能让接口失败。
+    """
+    if not result_file:
+        return
+    user_root = os.path.realpath(os.path.join(OUTDIR, str(user_id)))
+    full = os.path.realpath(result_file)
+    if not full.startswith(user_root + os.sep):
+        print(f"[delete] 跳过用户目录外的文件：{result_file}", flush=True)
+        return
+    try:
+        if os.path.isfile(full):
+            os.remove(full)
+            print(f"[delete] 已删除任务文件：{full}", flush=True)
+    except Exception as e:
+        print(f"[delete] 删除任务文件失败：{full} error={type(e).__name__}: {e}", flush=True)
+
+
+def _task_deletable(task):
+    """任务是否允许删除：终态直接放行，服务重启遗留的 running 也放行。
+
+    服务重启后内存里的 stop_event 没了，DB 里还是 running，列表接口早已把它
+    显示成「已中断」（_effective_status）——这类僵尸任务必须能删，否则用户永远
+    清不掉。反过来，本进程里登记过停止事件的 running 说明线程还活着，一律 409，
+    避免删掉正在跑的任务导致产物/计费错乱。
+    """
+    if task.status in TERMINAL_TASK_STATUSES:
+        return True
+    if task.status != "running":
+        return False  # waiting_confirm 等：先停止/确认再删
+    if (time.time() - (task.updated_at or 0)) <= STALE_SECONDS:
+        return False
+    with _stop_events_lock:
+        return task.id not in _stop_events
+
+
+def delete_task(user_id, task_id):
+    """删除自己的「已结束」任务（记录 + 产物文件）。
+
+    - 只能删自己的：别人的任务统一按 404，避免泄露是否存在；
+    - 只能删终态（completed/cancelled/failed/interrupted）：
+      running / waiting_confirm 返回 409，让用户先停止（重启遗留的僵尸
+      running 按 interrupted 处理，见 _task_deletable）；
+    - billing / events 一律不删，对账需要。
+    """
+    session = db.get_session()
+    try:
+        task = (session.query(db.Task)
+                .filter(db.Task.id == task_id, db.Task.user_id == user_id).first())
+        if not task:
+            raise ServiceError("任务不存在", status_code=404)
+        if not _task_deletable(task):
+            raise ServiceError("任务还在进行中，先停止再删除", status_code=409)
+        result_file = task.result_file or ""
+        session.delete(task)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+    _remove_task_result_file(user_id, result_file)
+    return {"ok": True}
+
+
 # ---------- 任务查询 ----------
 def _effective_status(task):
     if task["status"] == "running" and (time.time() - task["updated_at"]) > STALE_SECONDS:
@@ -1554,7 +1701,9 @@ def list_tasks(user_id):
         result = []
         for t in tasks:
             d = {"id": t.id, "title": t.title, "status": t.status, "message": t.message,
-                 "cost": t.cost, "created_at": t.created_at, "updated_at": t.updated_at}
+                 "cost": t.cost, "created_at": t.created_at, "updated_at": t.updated_at,
+                 # 旧库 progress 可能是 NULL，按 0 处理，读接口不能因此 500
+                 "progress": round(float(t.progress or 0), 3)}
             d["status"] = _effective_status(d)
             d["has_file"] = bool(t.result_file and os.path.exists(t.result_file))
             result.append(d)

@@ -62,6 +62,9 @@ class Task(Base):
     output_tokens = Column(Integer, nullable=True, default=0)
     asr_seconds = Column(Float, nullable=True, default=0.0)
     fail_reason = Column(String(50), nullable=True, default="")
+    # 真实进度（0~1）：video_to_note.run 每个事件都带 pct，service._run_task 落库，
+    # 前端进度条据此显示。旧库里可能是 NULL，读的时候按 0 处理。
+    progress = Column(Float, nullable=False, default=0.0)
 
 
 class Billing(Base):
@@ -182,6 +185,8 @@ def init_db():
         conn.execute(text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS asr_seconds DOUBLE PRECISION DEFAULT 0"))
         conn.execute(text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS fail_reason VARCHAR(50) DEFAULT ''"))
         conn.execute(text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS preset_name VARCHAR(100) DEFAULT ''"))
+        # 真实进度（0~1）。幂等：老库补列，已有列时是 no-op。
+        conn.execute(text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress DOUBLE PRECISION DEFAULT 0"))
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS bili_cookie TEXT DEFAULT ''"))
         # 体验账户：phone 允许为空；游客标识/配额字段；索引用于按 guest_key 和 IP 查询
         conn.execute(text("ALTER TABLE users ALTER COLUMN phone DROP NOT NULL"))

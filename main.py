@@ -247,6 +247,12 @@ def confirm(task_id: int, user_id: int = Depends(get_current_user)):
     return service.confirm_task(task_id, user_id)
 
 
+@app.delete("/api/task/{task_id}")
+def delete_task(task_id: int, user_id: int = Depends(get_current_user)):
+    """删除自己的已结束任务；进行中返回 409，别人/不存在返回 404。"""
+    return service.delete_task(user_id, task_id)
+
+
 # ---------- 任务 / 余额 ----------
 @app.get("/api/tasks")
 def tasks(user_id: int = Depends(get_current_user)):
