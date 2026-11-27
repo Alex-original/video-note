@@ -20,7 +20,30 @@ from service import ServiceError
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
+
+
+def _load_admin_password():
+    """读取并校验管理员密码：fail-closed，未配置或过短直接拒绝启动。
+
+    历史写法是 os.getenv("ADMIN_PASSWORD", "admin123")，env 一旦丢失
+    （换机器 / 重建容器 / compose 漏写）管理员密码就会静默变成弱口令。
+    这里改成启动即校验，宁可起不来也不接受弱口令。
+    """
+    password = os.getenv("ADMIN_PASSWORD", "").strip()
+    if not password:
+        raise RuntimeError(
+            "ADMIN_PASSWORD 未配置或为空，请在 .env / compose 环境变量中设置"
+            "（至少 12 位）"
+        )
+    if len(password) < 12:
+        raise RuntimeError(
+            "ADMIN_PASSWORD 长度不足 12 位，请在 .env / compose 环境变量中设置"
+            "至少 12 位的密码"
+        )
+    return password
+
+
+ADMIN_PASSWORD = _load_admin_password()
 VIEWER_PASSWORD = os.getenv("VIEWER_PASSWORD", "").strip()
 
 app = FastAPI(title="视频转笔记")
