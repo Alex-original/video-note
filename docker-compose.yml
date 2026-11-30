@@ -34,7 +34,7 @@ services:
       ALIPAY_PUBLIC_KEY: ${ALIPAY_PUBLIC_KEY:-}
       ALIPAY_NOTIFY_URL: ${ALIPAY_NOTIFY_URL:-}
       # 必填：至少 12 位；缺失或过短时 main.py 会拒绝启动，这里用 :? 让 compose 先报错
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required and must be at least 12 chars}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required (>=12 chars, fail-closed)}
       VIEWER_PASSWORD: ${VIEWER_PASSWORD:-}
       RECHARGE_WHITELIST: ${RECHARGE_WHITELIST:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY}
