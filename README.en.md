@@ -106,7 +106,7 @@ The first start builds the image (~1–2 min) and brings up two containers: Post
 | `ALIPAY_PRIVATE_KEY` | Optional | Alipay app private key (PKCS8) |
 | `ALIPAY_PUBLIC_KEY` | Optional | Alipay public key (for callback verification) |
 | `ALIPAY_NOTIFY_URL` | Optional | Alipay async callback URL |
-| `ADMIN_PASSWORD` | **Required** | Admin dashboard password, **at least 12 chars**; missing or shorter → the service refuses to start (no default anymore) |
+| `ADMIN_PASSWORD` | **Required** | Admin dashboard password, **at least 8 chars and must not be `admin123`**; missing / too short / default value → the service refuses to start (no default anymore) |
 | `POSTGRES_PASSWORD` | Optional | Database password (default `video_note`) |
 | `RECHARGE_WHITELIST` | Optional | Recharge allowlist (comma-separated phones; empty = open to all) |
 | `BILI_COOKIES_FILE` | Optional | Bilibili cookies file path (server-side, for subtitles/audio requiring login) |

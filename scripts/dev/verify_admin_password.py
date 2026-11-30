@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ADHOC-20261127-01-E1：验证 ADMIN_PASSWORD 已改为 fail-closed。
+"""ADHOC-20261130-02-E1：验证 ADMIN_PASSWORD 下限 8 位 + 显式禁止默认密码。
 
 用法（在仓库根目录执行，任意 python 解释器均可，建议 .venv/bin/python）：
 
@@ -35,11 +35,12 @@ CASES = [
     ("1. 未设置 ADMIN_PASSWORD", None, "reject", "未配置或为空"),
     ('1b. ADMIN_PASSWORD=""（空字符串）', "", "reject", "未配置或为空"),
     ('1c. ADMIN_PASSWORD="   "（纯空格）', "   ", "reject", "未配置或为空"),
-    ('2a. ADMIN_PASSWORD="123456"（6 位）', "123456", "reject", "长度不足 12 位"),
-    ('2b. ADMIN_PASSWORD="admin123"（8 位，历史默认值）', "admin123", "reject", "长度不足 12 位"),
-    ('2c. ADMIN_PASSWORD="Abcdefgh123"（11 位边界）', "Abcdefgh123", "reject", "长度不足 12 位"),
-    ('3. ADMIN_PASSWORD="StrongPass-2026!"（16 位强密码）', "StrongPass-2026!", "accept", None),
-    ('4. ADMIN_PASSWORD="Abcdefgh1234"（12 位边界）', "Abcdefgh1234", "accept", None),
+    ('2a. ADMIN_PASSWORD="1234567"（7 位，低于下限）', "1234567", "reject", "至少 8 位"),
+    ('3a. ADMIN_PASSWORD="admin123"（8 位，历史默认值）', "admin123", "reject", "不能使用默认密码"),
+    ('3b. ADMIN_PASSWORD="Admin123"（默认值大小写变体）', "Admin123", "reject", "不能使用默认密码"),
+    ('3c. ADMIN_PASSWORD="ADMIN123"（默认值全大写变体）', "ADMIN123", "reject", "不能使用默认密码"),
+    ('4. ADMIN_PASSWORD="abcd1234"（8 位边界）', "abcd1234", "accept", None),
+    ('5. ADMIN_PASSWORD="StrongPass-2026!"（16 位强密码）', "StrongPass-2026!", "accept", None),
 ]
 
 

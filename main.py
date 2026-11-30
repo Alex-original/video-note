@@ -3,8 +3,10 @@
 运行：uvicorn main:app --host 0.0.0.0 --port 7860
 静态前端在 static/ 目录（阶段 2 接入）。
 """
+import ipaddress
 import os
 import secrets
+import threading
 import time
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -22,23 +24,33 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 
+MIN_ADMIN_PASSWORD_LEN = 8
+DEFAULT_ADMIN_PASSWORD = "admin123"
+
+
 def _load_admin_password():
-    """读取并校验管理员密码：fail-closed，未配置或过短直接拒绝启动。
+    """读取并校验管理员密码：fail-closed，未配置 / 过短 / 默认值直接拒绝启动。
 
     历史写法是 os.getenv("ADMIN_PASSWORD", "admin123")，env 一旦丢失
     （换机器 / 重建容器 / compose 漏写）管理员密码就会静默变成弱口令。
-    这里改成启动即校验，宁可起不来也不接受弱口令。
+    这里改成启动即校验，宁可起不来也不接受弱口令；admin123 虽然够 8 位，
+    但它是历史默认值，显式禁止。错误信息只描述规则，不回显密码本身。
     """
     password = os.getenv("ADMIN_PASSWORD", "").strip()
     if not password:
         raise RuntimeError(
             "ADMIN_PASSWORD 未配置或为空，请在 .env / compose 环境变量中设置"
-            "（至少 12 位）"
+            f"（至少 {MIN_ADMIN_PASSWORD_LEN} 位）"
         )
-    if len(password) < 12:
+    if password.lower() == DEFAULT_ADMIN_PASSWORD:
         raise RuntimeError(
-            "ADMIN_PASSWORD 长度不足 12 位，请在 .env / compose 环境变量中设置"
-            "至少 12 位的密码"
+            f"ADMIN_PASSWORD 不能使用默认密码 {DEFAULT_ADMIN_PASSWORD}，"
+            f"请设置至少 {MIN_ADMIN_PASSWORD_LEN} 位的非默认密码"
+        )
+    if len(password) < MIN_ADMIN_PASSWORD_LEN:
+        raise RuntimeError(
+            f"ADMIN_PASSWORD 长度不足 {MIN_ADMIN_PASSWORD_LEN} 位，"
+            f"请在 .env / compose 环境变量中设置至少 {MIN_ADMIN_PASSWORD_LEN} 位的密码"
         )
     return password
 
@@ -383,31 +395,128 @@ def docs_privacy():
 
 
 # ---------- 管理看板（密码鉴权）----------
-def check_admin(x_admin_password: str = Header(default="")):
+# 登录失败限流：同一来源 IP 连续 LOGIN_MAX_FAILS 次密码错误 → 锁定 LOGIN_LOCK_SECONDS 秒。
+# 8 位密码比 12 位更容易被暴力破解，这里按 IP 计数兜底（单实例 uvicorn，内存计数即可；
+# 同步端点跑在线程池里，所以计数必须加锁）。锁定期内即使密码正确也拒绝（防时序侧信道）。
+LOGIN_MAX_FAILS = 5
+LOGIN_LOCK_SECONDS = 300
+
+# 只有来自可信反代（本机回环 / docker 私有网桥）的请求才信任 X-Forwarded-For。
+# 直连 7860 时 request.client.host 就是真实客户端 IP，此时 XFF 可被任意伪造，必须忽略。
+TRUSTED_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.1/32"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("172.16.0.0/12"),
+)
+
+_login_fail_lock = threading.Lock()
+_login_failures = {}  # ip -> {"fails": int, "locked_until": float}
+
+
+def _is_trusted_proxy(peer: str) -> bool:
+    """peer 是否在可信反代网段内（127.0.0.1 / ::1 / 172.16.0.0/12）。"""
+    try:
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in TRUSTED_PROXY_NETS)
+
+
+def _client_ip(request: Request) -> str:
+    """取真实来源 IP：只有可信代理转发时才采信 X-Forwarded-For。
+
+    经 nginx 的请求 peer 是 docker 网关（如 172.18.0.1），nginx 用
+    $proxy_add_x_forwarded_for 把真实来源追加在最后一段；直连 7860 的请求
+    peer 就是客户端自己的公网 IP，此时 XFF 完全由客户端伪造，必须忽略，
+    否则轮换 XFF 就能绕过登录失败限流。
+    """
+    peer = request.client.host if request.client else "unknown"
+    if not _is_trusted_proxy(peer):
+        return peer
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return peer
+
+
+def _rate_limit_check(ip: str) -> None:
+    """锁定期内直接 429；锁到期则清掉计数，自动恢复。"""
+    now = time.time()
+    locked = False
+    with _login_fail_lock:
+        entry = _login_failures.get(ip)
+        if entry and entry["locked_until"] > now:
+            locked = True
+        elif entry and entry["locked_until"]:
+            _login_failures.pop(ip, None)
+    if locked:
+        raise HTTPException(status_code=429, detail="尝试次数过多，请 5 分钟后再试")
+
+
+def _record_login_failure(ip: str) -> None:
+    """记录一次密码错误；达到阈值时上锁并打日志（只记 IP 与次数，绝不记密码）。"""
+    now = time.time()
+    log_fails = None
+    lock_seconds = LOGIN_LOCK_SECONDS
+    with _login_fail_lock:
+        entry = _login_failures.setdefault(ip, {"fails": 0, "locked_until": 0.0})
+        entry["fails"] += 1
+        if entry["fails"] >= LOGIN_MAX_FAILS and not entry["locked_until"]:
+            entry["locked_until"] = now + lock_seconds
+            log_fails = entry["fails"]
+    if log_fails is not None:
+        print(
+            f"[ADMIN-AUTH] 登录失败次数过多，已锁定 ip={ip} fails={log_fails} "
+            f"lock_seconds={lock_seconds:g}",
+            flush=True,
+        )
+
+
+def _reset_login_failures(ip: str) -> None:
+    """成功登录即清零该 IP 的失败计数。"""
+    with _login_fail_lock:
+        _login_failures.pop(ip, None)
+
+
+def check_admin(request: Request, x_admin_password: str = Header(default="")):
+    ip = _client_ip(request)
+    _rate_limit_check(ip)
     if not secrets.compare_digest(x_admin_password, ADMIN_PASSWORD):
-        from fastapi import HTTPException
+        _record_login_failure(ip)
         raise HTTPException(status_code=401, detail="管理员密码错误")
+    _reset_login_failures(ip)
     return True
 
 
-def check_viewer(x_admin_password: str = Header(default="")):
+def check_viewer(request: Request, x_admin_password: str = Header(default="")):
     """访客鉴权：管理员密码或访客密码均可（仅读权限）。"""
+    ip = _client_ip(request)
+    _rate_limit_check(ip)
     ok = secrets.compare_digest(x_admin_password, ADMIN_PASSWORD)
     if not ok and VIEWER_PASSWORD:
         ok = secrets.compare_digest(x_admin_password, VIEWER_PASSWORD)
     if not ok:
-        from fastapi import HTTPException
+        _record_login_failure(ip)
         raise HTTPException(status_code=401, detail="密码错误")
+    _reset_login_failures(ip)
     return True
 
 
 @app.get("/api/admin/role")
-def admin_role(x_admin_password: str = Header(default="")):
+def admin_role(request: Request, x_admin_password: str = Header(default="")):
+    ip = _client_ip(request)
+    _rate_limit_check(ip)
     if secrets.compare_digest(x_admin_password, ADMIN_PASSWORD):
+        _reset_login_failures(ip)
         return {"role": "admin"}
     if VIEWER_PASSWORD and secrets.compare_digest(x_admin_password, VIEWER_PASSWORD):
+        _reset_login_failures(ip)
         return {"role": "viewer"}
-    from fastapi import HTTPException
+    _record_login_failure(ip)
     raise HTTPException(status_code=401, detail="密码错误")
 
 

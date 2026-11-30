@@ -33,7 +33,8 @@ services:
       ALIPAY_PRIVATE_KEY: ${ALIPAY_PRIVATE_KEY:-}
       ALIPAY_PUBLIC_KEY: ${ALIPAY_PUBLIC_KEY:-}
       ALIPAY_NOTIFY_URL: ${ALIPAY_NOTIFY_URL:-}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required and must be at least 12 chars}
+      # 管理看板密码：至少 8 位且不能是 admin123；未配置 / 过短 / 默认值都会拒绝启动
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required (min 8 chars, must not be default)}
       VIEWER_PASSWORD: ${VIEWER_PASSWORD:-}
       RECHARGE_WHITELIST: ${RECHARGE_WHITELIST:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY}
