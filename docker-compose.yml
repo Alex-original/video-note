@@ -17,8 +17,9 @@ services:
     mem_limit: 512m
     memswap_limit: 768m
     build: .
+    # 只绑回环：对外统一走 nginx（HTTPS/限流），避免直连 IP:7860 绕过并脱出访问日志
     ports:
-      - "7860:7860"
+      - "127.0.0.1:7860:7860"
     volumes:
       - ./data:/data
     environment:
