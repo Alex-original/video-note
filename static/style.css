@@ -205,8 +205,25 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
 .progress > i { display: block; height: 100%; border-radius: 3px; background: var(--amber); transition: width .5s ease; }
 .progress-label { font-size: 11px; line-height: 1.4; color: var(--text-3); margin-top: -4px; }
 /* 操作区按钮多（预览/复制/下载/删除），窄屏允许换行，别把字挤扁 */
-.task-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.task-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .task-actions .btn { flex: 1 1 88px; }
+/* 删除＝纯图标按钮：固定 36×36（与 .btn-sm 同高），不参与等宽拉伸，
+   靠 margin-left:auto 贴到行尾，和前面三个操作按钮在视觉上分开。 */
+.task-del {
+  width: 36px; height: 36px; flex: 0 0 auto; margin-left: auto; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 8px; border: 1px solid var(--border); background: #fff;
+  color: var(--text-3); cursor: pointer; font-family: inherit;
+  transition: border-color .15s ease, background .15s ease, color .15s ease, box-shadow .15s ease;
+}
+.task-del svg { display: block; width: 17px; height: 17px; }
+.task-del:hover { border-color: #FCA5A5; background: var(--red-soft); color: var(--red); }
+.task-del:active { background: var(--red-bg); border-color: #F87171; }
+/* 键盘聚焦必须看得见：焦点环用红色，和 hover 的红系一致 */
+.task-del:focus-visible {
+  outline: 2px solid var(--red); outline-offset: 2px;
+  border-color: var(--red); background: var(--red-soft); color: var(--red);
+}
 .reason { display: flex; gap: 8px; padding: 8px 10px; border-radius: 6px; background: var(--red-soft); font-size: 12px; color: #991B1B; line-height: 1.5; }
 .empty { text-align: center; padding: 40px 16px; color: var(--text-4); font-size: 14px; }
 
@@ -438,7 +455,6 @@ textarea.input { height: auto; padding: 12px 16px; line-height: 1.6; resize: ver
     display: block; max-width: 100%; overflow-x: auto;
     -webkit-overflow-scrolling: touch; white-space: nowrap;
   }
-  /* 任务卡四个操作按钮在窄屏会换行；「删除」单独掉到第二行时别铺满整行，
-     既不好看也容易误触。桌面端仍保持等宽。 */
-  .task-actions .btn[data-delete] { flex: 0 0 auto; padding: 0 20px; }
+  /* 任务卡操作按钮在窄屏会换行。删除按钮已是固定 36×36 的图标按钮，
+     不参与 .btn 的等宽规则，换行时也不铺满整行，因此这里不再需要特例。 */
 }

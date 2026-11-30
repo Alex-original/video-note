@@ -912,9 +912,11 @@ function renderTasks(tasks) {
       actions.push(`<button class="btn btn-ghost btn-sm" data-copy="${t.id}">复制全文</button>`);
       actions.push(`<button class="btn btn-primary btn-sm" data-download="${t.id}">下载文档</button>`);
     }
-    // 终态任务给删除入口：否则「已停止 / 失败」的记录会一直堆在列表里删不掉
+    // 终态任务给删除入口：否则「已停止 / 失败」的记录会一直堆在列表里删不掉。
+    // 用纯图标按钮（而不是带「删除」文字的普通按钮）：删除是低频破坏性操作，
+    // 不该和「预览 / 复制 / 下载」抢同样的宽度和视觉权重；靠行尾单独放，减少误触。
     if (TERMINAL_STATUSES.includes(t.status)) {
-      actions.push(`<button class="btn btn-ghost btn-sm" data-delete="${t.id}">删除</button>`);
+      actions.push(`<button class="task-del" type="button" data-delete="${t.id}" title="删除任务" aria-label="删除任务"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 6h18"/><path d="M8 6V4.5A1.5 1.5 0 0 1 9.5 3h5A1.5 1.5 0 0 1 16 4.5V6"/><path d="M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14"/><path d="M10 11v6"/><path d="M14 11v6"/></svg></button>`);
     }
     if (actions.length) body += `<div class="task-actions">${actions.join('')}</div>`;
     if (t.id in expandedPreview) body += `<div class="preview-box markdown-body">${expandedPreview[t.id]}</div>`;
