@@ -961,8 +961,136 @@ def start_sms_delivery_worker():
 
 
 # ---------- 登录 ----------
-def send_code(phone):
-    ok, msg = sms.send_code(phone)
+# 验证码只有 6 位（100 万组合），失败无限制就能被穷举；这里按手机号 + 来源 IP
+# 双维度计数并锁定。单实例 uvicorn 用内存计数即可（重启清零可接受）；同步路由
+# 跑在线程池里，状态读写必须加锁。失败日志只记打码手机号 / IP / 次数，绝不记码。
+LOGIN_ATTEMPT_WINDOW_SECONDS = 600  # 计数窗口：10 分钟
+LOGIN_FAILS_TO_INVALIDATE = 3       # 同号连续失败 3 次 → 作废当前验证码
+LOGIN_MAX_ATTEMPTS_PHONE = 5        # 同号 10 分钟内失败 5 次 → 锁 10 分钟
+LOGIN_MAX_ATTEMPTS_IP = 20          # 同 IP 10 分钟内失败 20 次 → 锁 10 分钟
+LOGIN_LOCK_SECONDS = 600            # 锁定时长（测试会临时改小以验证自动恢复）
+LOGIN_LOCK_MESSAGE = "尝试次数过多，请 10 分钟后再试"
+LOGIN_IP_LOCK_MESSAGE = "当前网络尝试次数过多，请 10 分钟后再试"
+LOGIN_CODE_INVALID_MESSAGE = "验证码错误或已过期"
+LOGIN_CODE_INVALIDATED_MESSAGE = "验证码错误次数过多，请重新发送验证码后再试"
+
+_login_guard_lock = threading.Lock()
+_login_phone_state = {}  # phone -> {"fails": [ts, ...], "locked_until": float}
+_login_ip_state = {}     # ip    -> {"fails": [ts, ...], "locked_until": float}
+
+
+def _prune_login_fails(entry, now):
+    """丢掉计数窗口外的旧失败记录。"""
+    cutoff = now - LOGIN_ATTEMPT_WINDOW_SECONDS
+    if entry["fails"] and entry["fails"][0] <= cutoff:
+        entry["fails"] = [t for t in entry["fails"] if t > cutoff]
+
+
+def _login_state_entry(store, key, now):
+    """取（或新建）某个 key 的计数状态；锁已到期则整条清掉、重新计数。"""
+    entry = store.get(key)
+    if entry and entry["locked_until"] and entry["locked_until"] <= now:
+        store.pop(key, None)
+        entry = None
+    if entry is None:
+        entry = {"fails": [], "locked_until": 0.0}
+        store[key] = entry
+    _prune_login_fails(entry, now)
+    return entry
+
+
+def _purge_stale_login_states(store, now):
+    """状态表过大时清掉已过期且无锁的条目，防止随机手机号把内存撑爆。"""
+    cutoff = now - LOGIN_ATTEMPT_WINDOW_SECONDS
+    for key in [k for k, e in store.items()
+                if not e["locked_until"] and all(t <= cutoff for t in e["fails"])]:
+        store.pop(key, None)
+
+
+def _check_login_locks(phone, ip):
+    """锁定期内直接 429（手机号 / IP 任一命中）；锁到期自动清理。"""
+    now = time.time()
+    with _login_guard_lock:
+        for store, key, message in (
+            (_login_phone_state, phone, LOGIN_LOCK_MESSAGE),
+            (_login_ip_state, ip, LOGIN_IP_LOCK_MESSAGE),
+        ):
+            if not key:
+                continue
+            entry = store.get(key)
+            if not entry:
+                continue
+            if entry["locked_until"] > now:
+                raise ServiceError(message, status_code=429)
+            if entry["locked_until"]:
+                store.pop(key, None)
+
+
+def _record_login_failure(phone, ip):
+    """记录一次验证码校验失败，返回 {phone_fails, ip_fails, invalidated}。
+
+    达到 3 次作废该号当前验证码；达到 5 次（号）/ 20 次（IP）上锁。作废要写库，
+    放在锁外做，避免拿着计数锁做 I/O。
+    """
+    now = time.time()
+    lock_seconds = LOGIN_LOCK_SECONDS
+    with _login_guard_lock:
+        for store in (_login_phone_state, _login_ip_state):
+            if len(store) > 5000:
+                _purge_stale_login_states(store, now)
+        entry = _login_state_entry(_login_phone_state, phone, now)
+        entry["fails"].append(now)
+        phone_fails = len(entry["fails"])
+        phone_locked_now = False
+        if phone_fails >= LOGIN_MAX_ATTEMPTS_PHONE and not entry["locked_until"]:
+            entry["locked_until"] = now + lock_seconds
+            phone_locked_now = True
+        ip_fails = 0
+        ip_locked_now = False
+        if ip:
+            ip_entry = _login_state_entry(_login_ip_state, ip, now)
+            ip_entry["fails"].append(now)
+            ip_fails = len(ip_entry["fails"])
+            if ip_fails >= LOGIN_MAX_ATTEMPTS_IP and not ip_entry["locked_until"]:
+                ip_entry["locked_until"] = now + lock_seconds
+                ip_locked_now = True
+
+    should_invalidate = (phone_fails >= LOGIN_FAILS_TO_INVALIDATE
+                         and phone_fails % LOGIN_FAILS_TO_INVALIDATE == 0)
+    invalidated = sms.invalidate_codes(phone) if should_invalidate else 0
+    action = f"invalidate_codes({invalidated})" if should_invalidate else "wrong_code"
+    print(
+        f"[LOGIN-AUTH] 验证码校验失败 phone={sms.mask_phone(phone)} ip={ip or '-'} "
+        f"fails={phone_fails}/{LOGIN_MAX_ATTEMPTS_PHONE} "
+        f"ip_fails={ip_fails}/{LOGIN_MAX_ATTEMPTS_IP} action={action}",
+        flush=True,
+    )
+    if phone_locked_now:
+        print(
+            f"[LOGIN-AUTH] 手机号验证码失败次数过多，已锁定 phone={sms.mask_phone(phone)} "
+            f"ip={ip or '-'} fails={phone_fails} lock_seconds={lock_seconds:g}",
+            flush=True,
+        )
+    if ip_locked_now:
+        print(
+            f"[LOGIN-AUTH] IP 验证码失败次数过多，已锁定 ip={ip} fails={ip_fails} "
+            f"lock_seconds={lock_seconds:g}",
+            flush=True,
+        )
+    return {"phone_fails": phone_fails, "ip_fails": ip_fails,
+            "invalidated": invalidated}
+
+
+def _reset_login_attempts(phone, ip):
+    """登录成功：清零该手机号及来源 IP 的失败计数。"""
+    with _login_guard_lock:
+        _login_phone_state.pop(phone, None)
+        if ip:
+            _login_ip_state.pop(ip, None)
+
+
+def send_code(phone, ip=""):
+    ok, msg = sms.send_code(phone, ip)
     if not ok:
         raise ServiceError(msg)
     return msg
@@ -1092,17 +1220,27 @@ def _merge_guest_accounts(session, guest_key, user_id):
     return moved
 
 
-def login(phone, code, guest_key=""):
+def login(phone, code, guest_key="", ip=""):
     phone = (phone or "").strip()
     code = (code or "").strip()
+    ip = (ip or "").strip()
     if not phone:
         raise ServiceError("请输入手机号")
     if not (len(phone) == 11 and phone.isdigit()):
         raise ServiceError("手机号格式不正确")
     if not code:
         raise ServiceError("请输入验证码")
+    # 锁定检查在验码之前：锁定期内即使验证码正确也拒绝，避免攻击者用「正确码
+    # 是否通过」探测锁定状态，也避免锁内继续消耗尝试次数。
+    _check_login_locks(phone, ip)
     if not sms.verify_code(phone, code):
-        raise ServiceError("验证码错误或已过期")
+        info = _record_login_failure(phone, ip)
+        if info["phone_fails"] >= LOGIN_FAILS_TO_INVALIDATE:
+            # 达到作废阈值后统一提示重新发码，别只说「验证码错误」让用户反复试
+            raise ServiceError(LOGIN_CODE_INVALIDATED_MESSAGE)
+        raise ServiceError(LOGIN_CODE_INVALID_MESSAGE)
+    # 成功即清零该手机号与来源 IP 的失败计数（用户正常登录不该被历史失败连累）
+    _reset_login_attempts(phone, ip)
 
     merged_tasks = 0
     session = db.get_session()

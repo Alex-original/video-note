@@ -213,13 +213,15 @@ class AdminRefundReq(BaseModel):
 
 # ---------- 认证 ----------
 @app.post("/api/auth/send-code")
-def send_code(req: SendCodeReq):
-    return {"message": service.send_code(req.phone)}
+def send_code(req: SendCodeReq, request: Request):
+    # IP 由 _client_ip 解析（可信反代才采信 XFF），用于单 IP 日发送配额
+    return {"message": service.send_code(req.phone, _client_ip(request))}
 
 
 @app.post("/api/auth/login")
-def login(req: LoginReq):
-    return service.login(req.phone, req.code, req.guest_key)
+def login(req: LoginReq, request: Request):
+    # IP 用于单 IP 验证失败锁（20 次/10 分钟）
+    return service.login(req.phone, req.code, req.guest_key, _client_ip(request))
 
 
 @app.post("/api/auth/logout")

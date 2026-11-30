@@ -10,6 +10,7 @@
 """
 import os
 import random
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -23,6 +24,18 @@ SEND_INTERVAL_SECONDS = 60  # 同号发送间隔，防短信费被刷
 MAX_ACTIVE_CODES = 3  # 同一手机号最多同时有效 3 条（容忍乱序到达，又限制暴力破解面）
 CODE_RETENTION_SECONDS = 72 * 3600  # 记录（含明文验证码）保留 3 天供后台排查，之后清掉
 LEGACY_EXPIRE_SECONDS = 300  # 老数据的有效期常量，用于反推旧记录的发出时刻
+
+# ---- 每日发送配额（防短信轰炸 / 费用失控）----
+# 三道日配额叠加在 60 秒/号频控之上：
+#   单号 5 条 / 单 IP 20 条 / 全站 1000 条。
+# 单号与全站维度数 sms_codes 表当天的 send_ok 记录（天然跨重启、跨实例）；
+# IP 维度只能放进程内存（IPv6 / 反代场景无法稳定落库），按 BJT 自然日重置。
+SMS_DAILY_PER_PHONE = 5
+SMS_DAILY_PER_IP = 20
+SMS_DAILY_GLOBAL = 1000
+
+_ip_day_lock = threading.Lock()
+_ip_day_count = {}  # ip -> {"day": "YYYY-MM-DD", "count": int}
 
 # 送达回执：发出后等一会儿再去阿里云查，查到就停
 DELIVERY_CHECK_MIN_AGE = 20  # 秒
@@ -51,6 +64,66 @@ def sent_at(row):
     return row.expires_at - LEGACY_EXPIRE_SECONDS
 
 
+def mask_phone(phone):
+    """日志用手机号打码（138****1234），日志里绝不出现完整号码。"""
+    phone = (phone or "").strip()
+    if len(phone) >= 7:
+        return f"{phone[:3]}****{phone[-4:]}"
+    return "****"
+
+
+def _ip_day_key(ts):
+    """内存 IP 计数用的「天」键：BJT 自然日，跨天自动重新计数。"""
+    return datetime.fromtimestamp(ts, tz=BJT).strftime("%Y-%m-%d")
+
+
+def _ip_quota_get(ip, now):
+    """返回该 IP 今天已成功发送的条数；跨天自动归零。"""
+    day = _ip_day_key(now)
+    with _ip_day_lock:
+        entry = _ip_day_count.get(ip)
+        if not entry or entry["day"] != day:
+            entry = {"day": day, "count": 0}
+            _ip_day_count[ip] = entry
+        return entry["count"]
+
+
+def _ip_quota_bump(ip, now):
+    """发送成功后给该 IP 的当日计数 +1，返回新计数。"""
+    day = _ip_day_key(now)
+    with _ip_day_lock:
+        entry = _ip_day_count.get(ip)
+        if not entry or entry["day"] != day:
+            entry = {"day": day, "count": 0}
+            _ip_day_count[ip] = entry
+        entry["count"] += 1
+        return entry["count"]
+
+
+def _day_start(now):
+    """BJT 当天 00:00 的 Unix 时间戳。"""
+    return datetime.fromtimestamp(now, tz=BJT).replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def _count_sent_today(session, now, phone=None):
+    """统计当天（BJT 自然日）send_ok 的发送条数；phone 为空则统计全站。
+
+    口径统一用 sent_at(row) 判断，不直接比较 created_at：旧数据 created_at 为
+    NULL，发出时刻要靠 expires_at 反推，直接比 created_at 会漏算。先用
+    expires_at >= 今天 0 点粗筛（sent_at 必然 <= expires_at，不会漏），再用
+    sent_at 精确过滤。
+    """
+    start = _day_start(now)
+    q = session.query(db.SmsCode).filter(
+        db.SmsCode.send_ok.isnot(False),
+        db.SmsCode.expires_at >= start,
+    )
+    if phone is not None:
+        q = q.filter(db.SmsCode.phone == phone)
+    return sum(1 for row in q.all() if sent_at(row) >= start)
+
+
 def _mark(row_id, **fields):
     session = db.get_session()
     try:
@@ -75,9 +148,14 @@ def _prune(session, phone, now):
     ).delete(synchronize_session=False)
 
 
-def send_code(phone):
-    """发送验证码到指定手机号。返回 (ok, message)。"""
+def send_code(phone, ip=""):
+    """发送验证码到指定手机号。返回 (ok, message)。
+
+    ip 由 main._client_ip(request) 传入，用于单 IP 日配额；缺省时跳过 IP 维度
+    （兼容 service 内部调用与老测试）。
+    """
     phone = (phone or "").strip()
+    ip = (ip or "").strip()
     if not (len(phone) == 11 and phone.isdigit()):
         return False, "手机号格式不正确"
 
@@ -87,7 +165,26 @@ def send_code(phone):
 
     session = db.get_session()
     try:
-        # 频控只看「阿里云受理成功」的那些次：发失败不该把用户挡在 60 秒外面
+        # 1) 单号日配额：数 sms_codes 当天 send_ok 记录，跨重启仍然有效
+        phone_today = _count_sent_today(session, now, phone=phone)
+        if phone_today >= SMS_DAILY_PER_PHONE:
+            print(f"[SMS-QUOTA] 单号日配额已满，拒绝发送 phone={mask_phone(phone)} "
+                  f"ip={ip or '-'} today={phone_today} limit={SMS_DAILY_PER_PHONE}", flush=True)
+            return False, "该手机号今日发送次数已达上限"
+        # 2) 单 IP 日配额：内存计数，按 BJT 自然日重置
+        if ip:
+            ip_today = _ip_quota_get(ip, now)
+            if ip_today >= SMS_DAILY_PER_IP:
+                print(f"[SMS-QUOTA] 单 IP 日配额已满，拒绝发送 phone={mask_phone(phone)} "
+                      f"ip={ip} today={ip_today} limit={SMS_DAILY_PER_IP}", flush=True)
+                return False, "当前网络今日发送次数已达上限"
+        # 3) 全站日配额：超限必须留告警日志（短信费用风险）
+        global_today = _count_sent_today(session, now)
+        if global_today >= SMS_DAILY_GLOBAL:
+            print(f"[SMS-QUOTA] 全站今日短信量已达上限，拒绝发送 phone={mask_phone(phone)} "
+                  f"ip={ip or '-'} today={global_today} limit={SMS_DAILY_GLOBAL}", flush=True)
+            return False, "系统今日短信量已达上限，请稍后再试"
+        # 4) 原有 60 秒/号频控：只看「阿里云受理成功」的那些次，发失败不占额度
         latest = (session.query(db.SmsCode)
                   .filter(db.SmsCode.phone == phone,
                           db.SmsCode.send_ok.isnot(False))
@@ -111,13 +208,17 @@ def send_code(phone):
     if SMS_CONFIGURED:
         ok, msg, biz_id = _send_via_aliyun(phone, TEMPLATE_CODE, f'{{"code":"{code}"}}')
         if not ok:
-            # 留痕（后台能查到失败原因），但标记 send_ok=False 让它不参与频控
+            # 留痕（后台能查到失败原因），但标记 send_ok=False 让它不参与频控/配额
             _mark(row_id, send_ok=False, err_code=(msg or "发送失败")[:80])
             return False, f"短信发送失败：{msg}"
         _mark(row_id, send_ok=True, biz_id=biz_id)
+        if ip:
+            _ip_quota_bump(ip, now)
         return True, "验证码已发送，请查收短信"
     # 开发兜底：打印到服务端日志（flush 确保 Docker 非 TTY 下立即可见）
     print(f"[验证码] 手机号 {phone} 验证码 {code}（{CODE_EXPIRE_SECONDS // 60} 分钟内有效）", flush=True)
+    if ip:
+        _ip_quota_bump(ip, now)
     return True, f"开发模式验证码：{code}（{CODE_EXPIRE_SECONDS // 60} 分钟内有效）"
 
 
@@ -145,6 +246,30 @@ def verify_code(phone, code):
             r.used = True
         session.commit()
         return True
+    finally:
+        session.close()
+
+
+def invalidate_codes(phone):
+    """作废该号所有「未用、未过期、send_ok」的验证码，返回作废条数。
+
+    登录连续失败达到阈值时调用：即使攻击者已经撞对了码，也没有可继续登录的
+    验证码；正常用户必须重新发码才能再试。
+    """
+    phone = (phone or "").strip()
+    if not phone:
+        return 0
+    now = time.time()
+    session = db.get_session()
+    try:
+        n = (session.query(db.SmsCode)
+             .filter(db.SmsCode.phone == phone,
+                     db.SmsCode.used == False,
+                     db.SmsCode.send_ok.isnot(False),
+                     db.SmsCode.expires_at > now)
+             .update({db.SmsCode.used: True}, synchronize_session=False))
+        session.commit()
+        return int(n or 0)
     finally:
         session.close()
 
