@@ -1,5 +1,8 @@
 services:
   db:
+    # 内存限额：2026-11-30 ops 统一补写（运行态=512m/768m，冻结现状，非重新评估）
+    mem_limit: 512m
+    memswap_limit: 768m
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: video_note
@@ -10,6 +13,9 @@ services:
     restart: unless-stopped
 
   video-note:
+    # 内存限额：2026-11-30 ops 统一补写（运行态=512m/768m，冻结现状，非重新评估）
+    mem_limit: 512m
+    memswap_limit: 768m
     build: .
     ports:
       - "7860:7860"
