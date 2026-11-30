@@ -1,6 +1,8 @@
 """管理看板统计（只读），供 /api/admin/stats 调用。"""
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Mapping, Optional
 
 import psutil
 from sqlalchemy import func, or_, select, union
@@ -8,7 +10,6 @@ from sqlalchemy import func, or_, select, union
 import db
 import metrics
 import payment
-import sms
 
 BJT = timezone(timedelta(hours=8))
 
@@ -91,23 +92,6 @@ def _source_url(platform, video_id):
     if (platform or "") == "douyin":
         return f"https://www.douyin.com/video/{video_id}"
     return f"https://www.bilibili.com/video/{video_id}"
-
-
-def _sms_delivery_label(s):
-    """验证码送达情况：耗时 / 未回执 / 发送失败。
-
-    「发出 → 手机收到」是运营商通道决定的，慢的时候就是慢；这一列是用来
-    把「短信到底多久到」量出来的，不是用来优化的。
-    """
-    if not s.created_at:
-        return "—（旧数据）"  # 加追踪字段之前的老记录，没得查
-    if s.send_ok is False:
-        return f"未送达（{s.err_code}）" if s.err_code else "未送达"
-    if s.delivered_at:
-        return f"{int(s.delivered_at - sms.sent_at(s))}s 送达"
-    if s.delivery_checked:
-        return "无回执"
-    return "查询中"
 
 
 def _trend_7d(session):
@@ -328,107 +312,293 @@ def _paginate(data, total, page, page_size, full_phone=False):
     }
 
 
-def get_table(name, page=1, page_size=20, full_phone=False):
-    """数据库表查看器：分页返回指定表（默认手机号脱敏）。"""
+# ---------------------------------------------------------------------------
+# 表读取：注册表 + 显式白名单（默认拒绝）
+# ---------------------------------------------------------------------------
+
+# viewer 显式白名单：表名 -> 允许读取的字段集合。
+#
+# 为什么放在 stats.py 而不是 main.py：
+#   1) 字段级过滤必须在查询层落地（session.query 只 SELECT 白名单列）。这个
+#      能力和「表 -> 查询构造器」注册表都在 stats.py，白名单与注册表放在一起，
+#      新增表时在同一处就能看到「未列出 = 不可见」的约束，不会出现 main 已放行、
+#      stats 却按全列查询的错位。
+#   2) main.py 只负责鉴权和 HTTP 语义（403/404），不持有数据面策略。
+#
+# 当前为空：viewer 访问任何明细表都返回 403「数据表不可见」，与上一轮 lead
+# 批准的「viewer 只保留 /api/admin/stats」一致。以后要开放某张表，必须在这里
+# 显式写表名和字段集合；未列出的表 / 字段一律不可见（fail-closed）。
+VIEWER_ALLOWED: dict[str, set[str]] = {}
+
+# 任何角色都永远不可读的表（连字段级也不给）。
+# 优先级高于 VIEWER_ALLOWED：即使有人误把 sms_codes 写进白名单，get_table 也会
+# 在打开查询前返回 None，接口层按 404/403 拒绝，绝不会查这一张表。
+NEVER_READABLE = frozenset({"sms_codes"})
+
+
+@dataclass(frozen=True)
+class TableSpec:
+    """一张表的读取规格（注册表 value）。
+
+    - read_all: admin 完整读取，保留原有行构造（join / 展示字段 / 格式化）。
+    - model: 统计总数用。
+    - columns: viewer 字段级白名单**可投影**的列（公开字段名 -> SQLAlchemy 列）。
+      不在 columns 里的字段不能被白名单选中，避免放行一个查不出来的字段。
+      只依赖单列的展示字段（如 preset / fail_reason）可配 formatters；
+      url / download 这类由多列派生的字段不在此开放，白名单若写了会整表拒绝。
+    - order_by: 统一按主键倒序。
+    - join / join_fields: 只有选中的字段命中 join_fields 才 JOIN，白名单只选
+      本表字段时不会多一次关联。
+    - formatters: 查询后的展示格式化（时间戳 / 布尔等），不额外查列。
+    """
+    read_all: Callable[[Any, int, int], tuple[list[dict], int]]
+    model: Any = None
+    columns: Mapping[str, Any] = field(default_factory=dict)
+    order_by: Any = None
+    join: Optional[tuple[Any, Any]] = None
+    join_fields: frozenset = frozenset()
+    formatters: Mapping[str, Callable[[Any], Any]] = field(default_factory=dict)
+
+
+def _read_users(session, offset, limit):
+    total = session.query(db.User).count()
+    rows = (session.query(db.User).order_by(db.User.id.desc())
+            .offset(offset).limit(limit).all())
+    return ([{"id": u.id, "phone": u.phone, "balance": u.balance,
+              "is_internal": bool(u.is_internal),
+              "created_at": _fmt_ts(u.created_at)} for u in rows], total)
+
+
+def _read_tasks(session, offset, limit):
+    total = session.query(db.Task).count()
+    rows = (session.query(db.Task, db.User.phone)
+            .join(db.User, db.Task.user_id == db.User.id)
+            .order_by(db.Task.id.desc())
+            .offset(offset).limit(limit).all())
+    result = []
+    for t, phone in rows:
+        fr = t.fail_reason or ""
+        result.append({
+            "id": t.id, "phone": phone, "title": t.title, "status": t.status,
+            "preset": t.preset_name or "",
+            "fail_reason": FAIL_LABELS.get(fr, "其他") if fr else "",
+            "message": t.message or "",
+            "cost": round(t.cost, 4), "bvid": t.bvid or "",
+            "platform": t.platform or "bilibili",
+            # 原站链接：bvid 列存的是「平台内的视频 ID」，两个平台域名不同，不能都拼 bilibili
+            "url": _source_url(t.platform, t.bvid),
+            # 有产物的任务给个下载入口（前端见到这个键就渲染按钮）
+            "download": t.id if (t.status == "completed" and t.result_file) else "",
+            "created_at": _fmt_ts(t.created_at),
+        })
+    return result, total
+
+
+def _read_billing(session, offset, limit):
+    total = session.query(db.Billing).count()
+    rows = (session.query(db.Billing, db.User.phone)
+            .join(db.User, db.Billing.user_id == db.User.id)
+            .order_by(db.Billing.id.desc())
+            .offset(offset).limit(limit).all())
+    return ([{"id": b.id, "phone": phone, "amount": b.amount, "type": b.type,
+              "task_id": b.task_id, "created_at": _fmt_ts(b.created_at)}
+             for b, phone in rows], total)
+
+
+def _read_orders(session, offset, limit):
+    total = session.query(db.Order).count()
+    rows = (session.query(db.Order, db.User.phone)
+            .join(db.User, db.Order.user_id == db.User.id)
+            .order_by(db.Order.id.desc())
+            .offset(offset).limit(limit).all())
+    return ([{"id": o.id, "phone": phone, "amount": o.amount, "status": o.status,
+              "provider": o.provider, "out_trade_no": o.out_trade_no,
+              "created_at": _fmt_ts(o.created_at),
+              "paid_at": _fmt_ts(o.paid_at) if o.paid_at else ""}
+             for o, phone in rows], total)
+
+
+def _read_events(session, offset, limit):
+    total = session.query(db.Event).count()
+    rows = (session.query(db.Event, db.User.phone)
+            .join(db.User, db.Event.user_id == db.User.id)
+            .order_by(db.Event.id.desc())
+            .offset(offset).limit(limit).all())
+    return ([{"id": e.id, "phone": phone, "type": e.type,
+              "created_at": _fmt_ts(e.created_at)} for e, phone in rows], total)
+
+
+def _read_feedback(session, offset, limit):
+    total = session.query(db.Feedback).count()
+    rows = (session.query(db.Feedback, db.User.phone)
+            .join(db.User, db.Feedback.user_id == db.User.id)
+            .order_by(db.Feedback.id.desc())
+            .offset(offset).limit(limit).all())
+    return ([{"id": f.id, "phone": phone, "category": f.category,
+              "content": f.content, "created_at": _fmt_ts(f.created_at)}
+             for f, phone in rows], total)
+
+
+# 表名 -> 读取规格。**默认行为是“未注册即 None”（默认拒绝）**：
+# 以后新增表必须在这里显式注册一次；不注册的表在接口层就是 404，viewer 永远
+# 无法通过“加一张表”顺带获得可见性。
+TABLE_SPECS: dict[str, TableSpec] = {
+    "users": TableSpec(
+        read_all=_read_users,
+        model=db.User,
+        columns={
+            "id": db.User.id,
+            "phone": db.User.phone,
+            "balance": db.User.balance,
+            "is_internal": db.User.is_internal,
+            "created_at": db.User.created_at,
+        },
+        order_by=db.User.id.desc(),
+        formatters={"is_internal": bool, "created_at": _fmt_ts},
+    ),
+    "tasks": TableSpec(
+        read_all=_read_tasks,
+        model=db.Task,
+        columns={
+            "id": db.Task.id,
+            "phone": db.User.phone,
+            "title": db.Task.title,
+            "status": db.Task.status,
+            "preset": db.Task.preset_name,
+            "fail_reason": db.Task.fail_reason,
+            "message": db.Task.message,
+            "cost": db.Task.cost,
+            "bvid": db.Task.bvid,
+            "platform": db.Task.platform,
+            "created_at": db.Task.created_at,
+        },
+        order_by=db.Task.id.desc(),
+        join=(db.User, db.Task.user_id == db.User.id),
+        join_fields=frozenset({"phone"}),
+        formatters={
+            "preset": lambda v: v or "",
+            "fail_reason": lambda v: FAIL_LABELS.get(v, "其他") if v else "",
+            "message": lambda v: v or "",
+            "cost": lambda v: round(v, 4),
+            "bvid": lambda v: v or "",
+            "platform": lambda v: v or "bilibili",
+            "created_at": _fmt_ts,
+        },
+    ),
+    "billing": TableSpec(
+        read_all=_read_billing,
+        model=db.Billing,
+        columns={
+            "id": db.Billing.id,
+            "phone": db.User.phone,
+            "amount": db.Billing.amount,
+            "type": db.Billing.type,
+            "task_id": db.Billing.task_id,
+            "created_at": db.Billing.created_at,
+        },
+        order_by=db.Billing.id.desc(),
+        join=(db.User, db.Billing.user_id == db.User.id),
+        join_fields=frozenset({"phone"}),
+        formatters={"created_at": _fmt_ts},
+    ),
+    "orders": TableSpec(
+        read_all=_read_orders,
+        model=db.Order,
+        columns={
+            "id": db.Order.id,
+            "phone": db.User.phone,
+            "amount": db.Order.amount,
+            "status": db.Order.status,
+            "provider": db.Order.provider,
+            "out_trade_no": db.Order.out_trade_no,
+            "created_at": db.Order.created_at,
+            "paid_at": db.Order.paid_at,
+        },
+        order_by=db.Order.id.desc(),
+        join=(db.User, db.Order.user_id == db.User.id),
+        join_fields=frozenset({"phone"}),
+        formatters={"created_at": _fmt_ts, "paid_at": lambda v: _fmt_ts(v) if v else ""},
+    ),
+    "events": TableSpec(
+        read_all=_read_events,
+        model=db.Event,
+        columns={
+            "id": db.Event.id,
+            "phone": db.User.phone,
+            "type": db.Event.type,
+            "created_at": db.Event.created_at,
+        },
+        order_by=db.Event.id.desc(),
+        join=(db.User, db.Event.user_id == db.User.id),
+        join_fields=frozenset({"phone"}),
+        formatters={"created_at": _fmt_ts},
+    ),
+    "feedback": TableSpec(
+        read_all=_read_feedback,
+        model=db.Feedback,
+        columns={
+            "id": db.Feedback.id,
+            "phone": db.User.phone,
+            "category": db.Feedback.category,
+            "content": db.Feedback.content,
+            "created_at": db.Feedback.created_at,
+        },
+        order_by=db.Feedback.id.desc(),
+        join=(db.User, db.Feedback.user_id == db.User.id),
+        join_fields=frozenset({"phone"}),
+        formatters={"created_at": _fmt_ts},
+    ),
+}
+
+
+def get_table(name, page=1, page_size=20, full_phone=False, viewer_fields=None):
+    """数据库表查看器：分页返回指定表（默认手机号脱敏）。
+
+    - viewer_fields=None：admin 完整读取，行构造与历史行为一致。
+    - viewer_fields=集合：viewer 字段级读取。只有集合里的字段会进入 SELECT
+      （session.query 只列这些列），未注册的表 / 未列出的字段一律返回 None，
+      由 main.admin_table 转成 403；viewer 永远拿不到 full_phone。
+
+    默认拒绝：TABLE_SPECS 未注册的表返回 None（新增表默认不可读）；
+    NEVER_READABLE 里的表对任何角色都返回 None（sms_codes 连字段级都不给）。
+    """
     if page < 1:
         page = 1
     if page_size < 1:
         page_size = 20
+    if name in NEVER_READABLE:
+        return None
+    spec = TABLE_SPECS.get(name)
+    if spec is None:
+        return None
     offset = (page - 1) * page_size
     session = db.get_session()
     try:
-        if name == "users":
-            total = session.query(db.User).count()
-            rows = (session.query(db.User).order_by(db.User.id.desc())
-                    .offset(offset).limit(page_size).all())
-            return _paginate(
-                [{"id": u.id, "phone": u.phone, "balance": u.balance,
-                  "is_internal": bool(u.is_internal),
-                  "created_at": _fmt_ts(u.created_at)} for u in rows],
-                total, page, page_size, full_phone=full_phone)
+        if viewer_fields is None:
+            rows, total = spec.read_all(session, offset, page_size)
+            return _paginate(rows, total, page, page_size, full_phone=full_phone)
 
-        if name == "tasks":
-            total = session.query(db.Task).count()
-            rows = (session.query(db.Task, db.User.phone)
-                    .join(db.User, db.Task.user_id == db.User.id)
-                    .order_by(db.Task.id.desc())
-                    .offset(offset).limit(page_size).all())
-            result = []
-            for t, phone in rows:
-                fr = t.fail_reason or ""
-                result.append({
-                    "id": t.id, "phone": phone, "title": t.title, "status": t.status,
-                    "preset": t.preset_name or "",
-                    "fail_reason": FAIL_LABELS.get(fr, "其他") if fr else "",
-                    "message": t.message or "",
-                    "cost": round(t.cost, 4), "bvid": t.bvid or "",
-                    "platform": t.platform or "bilibili",
-                    # 原站链接：bvid 列存的是「平台内的视频 ID」，两个平台域名不同，不能都拼 bilibili
-                    "url": _source_url(t.platform, t.bvid),
-                    # 有产物的任务给个下载入口（前端见到这个键就渲染按钮）
-                    "download": t.id if (t.status == "completed" and t.result_file) else "",
-                    "created_at": _fmt_ts(t.created_at),
-                })
-            return _paginate(result, total, page, page_size, full_phone=full_phone)
-
-        if name == "billing":
-            total = session.query(db.Billing).count()
-            rows = (session.query(db.Billing, db.User.phone)
-                    .join(db.User, db.Billing.user_id == db.User.id)
-                    .order_by(db.Billing.id.desc())
-                    .offset(offset).limit(page_size).all())
-            return _paginate(
-                [{"id": b.id, "phone": phone, "amount": b.amount, "type": b.type,
-                  "task_id": b.task_id, "created_at": _fmt_ts(b.created_at)} for b, phone in rows],
-                total, page, page_size, full_phone=full_phone)
-
-        if name == "orders":
-            total = session.query(db.Order).count()
-            rows = (session.query(db.Order, db.User.phone)
-                    .join(db.User, db.Order.user_id == db.User.id)
-                    .order_by(db.Order.id.desc())
-                    .offset(offset).limit(page_size).all())
-            return _paginate(
-                [{"id": o.id, "phone": phone, "amount": o.amount, "status": o.status,
-                  "provider": o.provider, "out_trade_no": o.out_trade_no,
-                  "created_at": _fmt_ts(o.created_at),
-                  "paid_at": _fmt_ts(o.paid_at) if o.paid_at else ""} for o, phone in rows],
-                total, page, page_size, full_phone=full_phone)
-
-        if name == "events":
-            total = session.query(db.Event).count()
-            rows = (session.query(db.Event, db.User.phone)
-                    .join(db.User, db.Event.user_id == db.User.id)
-                    .order_by(db.Event.id.desc())
-                    .offset(offset).limit(page_size).all())
-            return _paginate(
-                [{"id": e.id, "phone": phone, "type": e.type,
-                  "created_at": _fmt_ts(e.created_at)} for e, phone in rows],
-                total, page, page_size, full_phone=full_phone)
-
-        if name == "sms_codes":
-            total = session.query(db.SmsCode).count()
-            rows = (session.query(db.SmsCode).order_by(db.SmsCode.id.desc())
-                    .offset(offset).limit(page_size).all())
-            return _paginate(
-                [{"id": s.id, "phone": s.phone, "code": s.code, "used": s.used,
-                  "sent_at": _fmt_ts(sms.sent_at(s)),
-                  "delivery": _sms_delivery_label(s),
-                  "carrier": s.err_code or ""} for s in rows],
-                total, page, page_size, full_phone=full_phone)
-
-        if name == "feedback":
-            total = session.query(db.Feedback).count()
-            rows = (session.query(db.Feedback, db.User.phone)
-                    .join(db.User, db.Feedback.user_id == db.User.id)
-                    .order_by(db.Feedback.id.desc())
-                    .offset(offset).limit(page_size).all())
-            return _paginate(
-                [{"id": f.id, "phone": phone, "category": f.category,
-                  "content": f.content, "created_at": _fmt_ts(f.created_at)}
-                 for f, phone in rows],
-                total, page, page_size, full_phone=full_phone)
-
-        return None
+        # viewer：字段级白名单。空集合 / 含不可投影字段 → 整表拒绝，不静默降级。
+        fields = set(viewer_fields)
+        selected = [f for f in spec.columns if f in fields]  # 按注册顺序，结果稳定
+        if not fields or len(selected) != len(fields) or spec.model is None:
+            return None
+        cols = [spec.columns[f].label(f) for f in selected]
+        query = session.query(*cols)
+        if spec.join is not None and (set(selected) & spec.join_fields):
+            target, onclause = spec.join
+            query = query.join(target, onclause)
+        rows = query.order_by(spec.order_by).offset(offset).limit(page_size).all()
+        data = []
+        for row in rows:
+            mapping = row._mapping
+            data.append({
+                f: (spec.formatters[f](mapping[f]) if f in spec.formatters else mapping[f])
+                for f in selected
+            })
+        total = int(session.query(func.count()).select_from(spec.model).scalar() or 0)
+        # 即使调用方误传 full_phone=True，viewer 路径也强制脱敏。
+        return _paginate(data, total, page, page_size, full_phone=False)
     finally:
         session.close()
+

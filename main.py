@@ -569,16 +569,30 @@ def admin_stats(_: str = Depends(check_viewer)):
 def admin_table(table: str, request: Request, page: int = 1, page_size: int = 20,
                 full_phone: bool = False,
                 role: str = Depends(check_admin_or_viewer)):
-    """数据库表查看：仅管理员；默认手机号脱敏。
+    """数据库表查看：默认拒绝 + 显式白名单（fail-closed）。
 
-    full_phone=true 只有管理员可用，且每次使用都写一条审计日志
-    （只记表名 / 来源 IP / 角色 / 时间，不记手机号或返回内容）。
-    非管理员带 full_phone 时明确 403，不静默降级成脱敏数据。
+    - admin：可读 TABLE_SPECS 注册且不在 NEVER_READABLE 的表，默认手机号脱敏；
+      full_phone=true 时返回完整号码并写一条审计日志（只记表名 / 来源 IP / 角色 /
+      时间，不记手机号或返回内容）。
+    - viewer：VIEWER_ALLOWED 未列出的表一律 403「数据表不可见」；字段级白名单在
+      stats.get_table 的查询层生效（只 SELECT 白名单列）。viewer 带 full_phone
+      同样 403，不静默降级。
+    - sms_codes 对任何角色都不可读：stats.get_table 返回 None → 404「表不存在」。
     """
     if full_phone and role != "admin":
         raise HTTPException(status_code=403, detail="full_phone 仅管理员可用")
     if role != "admin":
-        raise HTTPException(status_code=403, detail="数据表仅管理员可查看")
+        # viewer：默认拒绝。只有 stats.VIEWER_ALLOWED 里显式列出的表才继续，
+        # 且字段过滤交给查询层，main 不接触任何列选择。
+        allowed = stats.VIEWER_ALLOWED.get(table)
+        if not allowed:
+            raise HTTPException(status_code=403, detail="数据表不可见")
+        data = stats.get_table(table, page=page, page_size=page_size,
+                               viewer_fields=allowed)
+        if data is None:
+            # 表未注册 / 含不可投影字段 / 被 NEVER_READABLE 硬拦，统一按不可见处理。
+            raise HTTPException(status_code=403, detail="数据表不可见")
+        return data
     if full_phone:
         print(
             f"[ADMIN-AUDIT] full_phone table={table} ip={_client_ip(request)} "
