@@ -106,7 +106,7 @@ docker compose up -d --build
 | `ALIPAY_PRIVATE_KEY` | 可选 | 支付宝应用私钥（PKCS8） |
 | `ALIPAY_PUBLIC_KEY` | 可选 | 支付宝公钥（用于回调验签） |
 | `ALIPAY_NOTIFY_URL` | 可选 | 支付宝异步回调地址 |
-| `ADMIN_PASSWORD` | 可选 | 管理看板密码（默认 `admin123`） |
+| `ADMIN_PASSWORD` | **必填** | 管理看板密码，**至少 12 位**；未配置或不足 12 位服务拒绝启动（不再有默认值） |
 | `POSTGRES_PASSWORD` | 可选 | 数据库密码（默认 `video_note`） |
 | `RECHARGE_WHITELIST` | 可选 | 充值白名单（逗号分隔手机号；空 = 全员开放） |
 | `BILI_COOKIES_FILE` | 可选 | B 站 cookies 文件路径（服务器场景，用于下载需登录的字幕/音频） |
