@@ -27,6 +27,11 @@
 6. 成功登录清零计数（1 错 + 1 对 + 再错 4 次不锁，第 5 次才锁）；
 7. 锁定日志含 IP 与次数、不含任何测试密码；
 8. check_admin / check_viewer / admin_role 三处都吃限流；viewer 语义不变。
+
+ADHOC-20261130-03 之后 viewer 已读不到明细表：第 8 节的成功路径探针从
+`/api/admin/table/users` 换成 viewer 唯一保留的 `/api/admin/stats`，并补一条
+「viewer 读表 → 403」断言。本机没有容器里的 /data 挂载，测试里把
+stats.psutil.disk_usage 的 "/data" 映射到根盘，让 stats 真实返回。
 """
 import contextlib
 import io
@@ -65,6 +70,11 @@ os.environ.update({
 from fastapi.testclient import TestClient  # noqa: E402
 from starlette.requests import Request  # noqa: E402
 import main  # noqa: E402
+import stats  # noqa: E402
+
+# 本机无 /data（容器挂载卷）；仅测试时映射到根盘，让 /api/admin/stats 真实返回。
+_REAL_DISK_USAGE = stats.psutil.disk_usage
+stats.psutil.disk_usage = lambda path: _REAL_DISK_USAGE("/" if path == "/data" else path)
 
 client = TestClient(main.app)  # peer="testclient"（不可信）
 nginx_client = TestClient(main.app, client=("172.18.0.1", 50000))      # 可信反代
@@ -295,14 +305,21 @@ def main_() -> int:
         )
         ok_hdr = {"x-admin-password": ADMIN_PW, "x-test-ip": "10.0.0.7"}
         viewer_hdr = {"x-admin-password": VIEWER_PW, "x-test-ip": "10.0.0.7"}
-        rv_admin = client.get("/api/admin/table/users?page=1&page_size=1", headers=ok_hdr)
-        rv_viewer = client.get("/api/admin/table/users?page=1&page_size=1", headers=viewer_hdr)
+        rv_admin = client.get("/api/admin/stats", headers=ok_hdr)
+        rv_viewer = client.get("/api/admin/stats", headers=viewer_hdr)
+        rv_viewer_table = client.get("/api/admin/table/users?page=1&page_size=1", headers=viewer_hdr)
         ra_admin = client.get("/api/admin/douyin-cookie-status", headers=ok_hdr)
         check("check_viewer 成功路径（admin 密码）→ 200", rv_admin.status_code == 200, f"status={rv_admin.status_code}")
         check("check_viewer 成功路径（viewer 密码）→ 200", rv_viewer.status_code == 200, f"status={rv_viewer.status_code}")
+        check(
+            "viewer 读明细表 → 403（ADHOC-20261130-03 收紧后不再放行）",
+            rv_viewer_table.status_code == 403,
+            f"status={rv_viewer_table.status_code} body={rv_viewer_table.text}",
+        )
         check("check_admin 成功路径（admin 密码）→ 200", ra_admin.status_code == 200, f"status={ra_admin.status_code}")
     finally:
         main._client_ip = original_client_ip
+        stats.psutil.disk_usage = _REAL_DISK_USAGE
 
     print()
     total = TOTAL

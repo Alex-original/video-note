@@ -289,7 +289,36 @@ def get_admin_stats():
         session.close()
 
 
-def _paginate(data, total, page, page_size):
+def mask_phone(phone):
+    """手机号脱敏（展示层默认口径）。
+
+    - 11 位号码：保留前 3 后 4，中间 ****（138****1234）；
+    - 其他非空号码：保留首 3 与末 2，中间 ****；
+    - 去掉首尾空白后不足 7 位：整体 ****，避免短号/脏数据漏出。
+    None / 空串原样返回（游客账号没有手机号，前端按空值渲染）。
+    """
+    if phone is None:
+        return None
+    s = str(phone).strip()
+    if not s:
+        return s
+    if len(s) == 11:
+        return f"{s[:3]}****{s[-4:]}"
+    if len(s) >= 7:
+        return f"{s[:3]}****{s[-2:]}"
+    return "****"
+
+
+def _paginate(data, total, page, page_size, full_phone=False):
+    """组装分页响应；默认把 rows 里的 phone 脱敏。
+
+    脱敏收口在这一层而不是各表分支里：以后新增含 phone 的表也不会漏。
+    full_phone=True 时原样返回（调用方负责鉴权 + 审计，见 main.admin_table）。
+    """
+    if not full_phone:
+        for row in data:
+            if "phone" in row:
+                row["phone"] = mask_phone(row["phone"])
     return {
         "rows": data,
         "total": total,
@@ -299,8 +328,8 @@ def _paginate(data, total, page, page_size):
     }
 
 
-def get_table(name, page=1, page_size=20):
-    """数据库表查看器：分页返回指定表。"""
+def get_table(name, page=1, page_size=20, full_phone=False):
+    """数据库表查看器：分页返回指定表（默认手机号脱敏）。"""
     if page < 1:
         page = 1
     if page_size < 1:
@@ -316,7 +345,7 @@ def get_table(name, page=1, page_size=20):
                 [{"id": u.id, "phone": u.phone, "balance": u.balance,
                   "is_internal": bool(u.is_internal),
                   "created_at": _fmt_ts(u.created_at)} for u in rows],
-                total, page, page_size)
+                total, page, page_size, full_phone=full_phone)
 
         if name == "tasks":
             total = session.query(db.Task).count()
@@ -340,7 +369,7 @@ def get_table(name, page=1, page_size=20):
                     "download": t.id if (t.status == "completed" and t.result_file) else "",
                     "created_at": _fmt_ts(t.created_at),
                 })
-            return _paginate(result, total, page, page_size)
+            return _paginate(result, total, page, page_size, full_phone=full_phone)
 
         if name == "billing":
             total = session.query(db.Billing).count()
@@ -351,7 +380,7 @@ def get_table(name, page=1, page_size=20):
             return _paginate(
                 [{"id": b.id, "phone": phone, "amount": b.amount, "type": b.type,
                   "task_id": b.task_id, "created_at": _fmt_ts(b.created_at)} for b, phone in rows],
-                total, page, page_size)
+                total, page, page_size, full_phone=full_phone)
 
         if name == "orders":
             total = session.query(db.Order).count()
@@ -364,7 +393,7 @@ def get_table(name, page=1, page_size=20):
                   "provider": o.provider, "out_trade_no": o.out_trade_no,
                   "created_at": _fmt_ts(o.created_at),
                   "paid_at": _fmt_ts(o.paid_at) if o.paid_at else ""} for o, phone in rows],
-                total, page, page_size)
+                total, page, page_size, full_phone=full_phone)
 
         if name == "events":
             total = session.query(db.Event).count()
@@ -375,7 +404,7 @@ def get_table(name, page=1, page_size=20):
             return _paginate(
                 [{"id": e.id, "phone": phone, "type": e.type,
                   "created_at": _fmt_ts(e.created_at)} for e, phone in rows],
-                total, page, page_size)
+                total, page, page_size, full_phone=full_phone)
 
         if name == "sms_codes":
             total = session.query(db.SmsCode).count()
@@ -386,7 +415,7 @@ def get_table(name, page=1, page_size=20):
                   "sent_at": _fmt_ts(sms.sent_at(s)),
                   "delivery": _sms_delivery_label(s),
                   "carrier": s.err_code or ""} for s in rows],
-                total, page, page_size)
+                total, page, page_size, full_phone=full_phone)
 
         if name == "feedback":
             total = session.query(db.Feedback).count()
@@ -398,7 +427,7 @@ def get_table(name, page=1, page_size=20):
                 [{"id": f.id, "phone": phone, "category": f.category,
                   "content": f.content, "created_at": _fmt_ts(f.created_at)}
                  for f, phone in rows],
-                total, page, page_size)
+                total, page, page_size, full_phone=full_phone)
 
         return None
     finally:

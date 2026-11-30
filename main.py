@@ -8,6 +8,7 @@ import os
 import secrets
 import threading
 import time
+from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -443,6 +444,11 @@ def _client_ip(request: Request) -> str:
     return peer
 
 
+def _audit_ts() -> str:
+    """审计日志时间戳：UTC ISO8601（例：2026-11-30T07:35:00Z）。"""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def _rate_limit_check(ip: str) -> None:
     """锁定期内直接 429；锁到期则清掉计数，自动恢复。"""
     now = time.time()
@@ -483,27 +489,48 @@ def _reset_login_failures(ip: str) -> None:
 
 
 def check_admin(request: Request, x_admin_password: str = Header(default="")):
+    """管理员鉴权：只有管理员密码通过。
+
+    访客密码是**有效凭证但权限不够**，返回 403（前端据此提示「仅管理员可操作」），
+    只有真正错误的密码才 401——避免把「没登录」和「登录了但没权限」混为一谈，
+    也让 viewer 访问名单 / 明细表时稳定拿到 403。
+    """
     ip = _client_ip(request)
     _rate_limit_check(ip)
-    if not secrets.compare_digest(x_admin_password, ADMIN_PASSWORD):
-        _record_login_failure(ip)
-        raise HTTPException(status_code=401, detail="管理员密码错误")
-    _reset_login_failures(ip)
-    return True
+    if secrets.compare_digest(x_admin_password, ADMIN_PASSWORD):
+        _reset_login_failures(ip)
+        return True
+    if VIEWER_PASSWORD and secrets.compare_digest(x_admin_password, VIEWER_PASSWORD):
+        _reset_login_failures(ip)
+        raise HTTPException(status_code=403, detail="仅管理员可操作")
+    _record_login_failure(ip)
+    raise HTTPException(status_code=401, detail="管理员密码错误")
+
+
+def check_admin_or_viewer(request: Request, x_admin_password: str = Header(default="")):
+    """管理看板鉴权，返回角色 "admin" / "viewer"（仅读接口用）。
+
+    管理员密码优先；未配置访客密码时只有管理员能通过。登录失败同样计入限流，
+    语义与原来的 check_viewer 一致（锁定期内即使密码正确也 429）。
+    """
+    ip = _client_ip(request)
+    _rate_limit_check(ip)
+    if secrets.compare_digest(x_admin_password, ADMIN_PASSWORD):
+        _reset_login_failures(ip)
+        return "admin"
+    if VIEWER_PASSWORD and secrets.compare_digest(x_admin_password, VIEWER_PASSWORD):
+        _reset_login_failures(ip)
+        return "viewer"
+    _record_login_failure(ip)
+    raise HTTPException(status_code=401, detail="密码错误")
 
 
 def check_viewer(request: Request, x_admin_password: str = Header(default="")):
-    """访客鉴权：管理员密码或访客密码均可（仅读权限）。"""
-    ip = _client_ip(request)
-    _rate_limit_check(ip)
-    ok = secrets.compare_digest(x_admin_password, ADMIN_PASSWORD)
-    if not ok and VIEWER_PASSWORD:
-        ok = secrets.compare_digest(x_admin_password, VIEWER_PASSWORD)
-    if not ok:
-        _record_login_failure(ip)
-        raise HTTPException(status_code=401, detail="密码错误")
-    _reset_login_failures(ip)
-    return True
+    """访客鉴权：管理员密码或访客密码均可（仅读权限）。
+
+    只给聚合指标（/api/admin/stats）用；明细表 / 名单接口一律走 check_admin。
+    """
+    return check_admin_or_viewer(request, x_admin_password)
 
 
 @app.get("/api/admin/role")
@@ -521,23 +548,44 @@ def admin_role(request: Request, x_admin_password: str = Header(default="")):
 
 
 @app.get("/api/admin/viewer-login")
-def admin_viewer_login():
-    """访客一键登录：返回访客密码（只读凭证，公开无妨）。"""
+def admin_viewer_login(_: bool = Depends(check_admin)):
+    """访客一键登录：返回访客密码。
+
+    访客密码是只读凭证，但仍不能公开：否则任何人都能拿到 viewer 身份去看
+    聚合看板。所以这里要求管理员密码；未配置访客密码时按「未启用」处理。
+    """
     if not VIEWER_PASSWORD:
-        from fastapi import HTTPException
         raise HTTPException(status_code=403, detail="访客模式未启用")
     return {"password": VIEWER_PASSWORD}
 
 
 @app.get("/api/admin/stats")
-def admin_stats(_: bool = Depends(check_viewer)):
+def admin_stats(_: str = Depends(check_viewer)):
+    """聚合指标：viewer 唯一保留的读取入口（返回体不含手机号 / 订单号等 PII）。"""
     return stats.get_admin_stats()
 
 
 @app.get("/api/admin/table/{table}")
-def admin_table(table: str, page: int = 1, page_size: int = 20, _: bool = Depends(check_viewer)):
-    from fastapi import HTTPException
-    data = stats.get_table(table, page=page, page_size=page_size)
+def admin_table(table: str, request: Request, page: int = 1, page_size: int = 20,
+                full_phone: bool = False,
+                role: str = Depends(check_admin_or_viewer)):
+    """数据库表查看：仅管理员；默认手机号脱敏。
+
+    full_phone=true 只有管理员可用，且每次使用都写一条审计日志
+    （只记表名 / 来源 IP / 角色 / 时间，不记手机号或返回内容）。
+    非管理员带 full_phone 时明确 403，不静默降级成脱敏数据。
+    """
+    if full_phone and role != "admin":
+        raise HTTPException(status_code=403, detail="full_phone 仅管理员可用")
+    if role != "admin":
+        raise HTTPException(status_code=403, detail="数据表仅管理员可查看")
+    if full_phone:
+        print(
+            f"[ADMIN-AUDIT] full_phone table={table} ip={_client_ip(request)} "
+            f"role=admin at={_audit_ts()}",
+            flush=True,
+        )
+    data = stats.get_table(table, page=page, page_size=page_size, full_phone=full_phone)
     if data is None:
         raise HTTPException(status_code=404, detail="表不存在")
     return data
@@ -639,7 +687,7 @@ def bili_cookie_clear(target: tuple = Depends(get_bili_cookie_target)):
 
 
 @app.get("/api/admin/recharge-whitelist")
-def admin_recharge_whitelist(_: bool = Depends(check_viewer)):
+def admin_recharge_whitelist(_: bool = Depends(check_admin)):
     return service.list_recharge_whitelist()
 
 
@@ -654,7 +702,7 @@ def admin_remove_recharge_whitelist(phone: str, _: bool = Depends(check_admin)):
 
 
 @app.get("/api/admin/recharge-blacklist")
-def admin_recharge_blacklist(_: bool = Depends(check_viewer)):
+def admin_recharge_blacklist(_: bool = Depends(check_admin)):
     return service.list_recharge_blacklist()
 
 
