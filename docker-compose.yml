@@ -18,7 +18,8 @@ services:
     memswap_limit: 768m
     build: .
     ports:
-      - "127.0.0.1:7860:7860"   # 只绑回环：公网必须走 nginx（HTTPS + 限流），直连 7860 会绕过
+      - "7860:7860"   # ⚠️ 2026-11-30 回滚：Oliver 的入口就是 http://<IP>:7860，不能只绑回环
+                      # 安全加固（HTTPS/限流）需先确认访问方式变更，不能自行收紧
     volumes:
       - ./data:/data
     environment:
